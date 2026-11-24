@@ -408,8 +408,10 @@ const Dashboard = (() => {
   }
 
   function renderRecentTransactions() {
-    const recent = filteredTxs(accountingDate)
-      .sort((a, b) => accountingDate(b).localeCompare(accountingDate(a))).slice(0, 5);
+    // Inclusões são acrescentadas ao fim; edições mantêm a posição original.
+    // Inverta apenas a cópia filtrada, sem reordenar os dados persistidos nem
+    // confundir datas de parcelas/faturas com a ordem de inclusão.
+    const recent = filteredTxs(accountingDate).reverse().slice(0, 5);
     $("#dash-recent-list").innerHTML = recent.map(t => {
       const income = t.type === "receita";
       const detail = [t.account, t.category, fmtDate(accountingDate(t))].filter(Boolean).join(" · ");

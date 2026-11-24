@@ -62,7 +62,7 @@ source = source.replace('  return { open, openTxModal,', `
   globalThis.audit = {
     requestDeleteTx, deleteSeries, openAdvance, saveAdvance, advanceCandidates, updateAdvance,
     splitInstallments, tableTxs, sortTxs, allMonths, renderCharts, saveTxModal, openTxModal, openMetaModal, saveMetaModal,
-    openLimitModal, saveLimitModal, renderTable, renderSummary, parcSiblings, fixedSiblings,
+    openLimitModal, saveLimitModal, renderTable, renderSummary, renderRecentTransactions, parcSiblings, fixedSiblings,
     resolveImportDate, appendImported, addBulk, exportCSV, saveCur, undo, moneyTip, refreshFromStore,
     existingTxKeys, existingSeriesKeys, existingTransactions, getImportTargetId, renderAll, limitStats, metaStats, addToMeta, fillTxFromReceipt, changeBill, currencyBreakdown,
     setDataset(value) { ds = value; billCalendarDate = todayISO(); }, getDataset() { return ds; },
@@ -88,6 +88,64 @@ function acceptReceiptConfirmation() {
   assert.equal(typeof cb,'function','Deve haver confirmação pendente');
   vm.runInContext('closeConfirmModal()',ctx);cb();
 }
+
+const recentIds = () => [...get('#dash-recent-list').innerHTML.matchAll(/data-recent-id="([^"]+)"/g)].map(match => match[1]);
+
+test('últimas transações priorizam a inclusão, mesmo quando parcelas C6 têm data posterior', () => {
+  const ds=dataset();
+  ds.transactions=[
+    tx('parcela-antiga',{account:'C6',date:'2026-10-28',installment:'3/6',purchaseDate:'2026-08-28',billClosingDate:'2026-10-29'}),
+    tx('compra-nova',{date:'2026-10-02'}),
+    tx('receita-nova',{date:'2026-10-01',type:'receita'}),
+  ];
+  saveBase(ds);
+  const before=JSON.stringify(ds),saved=JSON.stringify([...storage]);
+  api.renderRecentTransactions();
+  assert.deepEqual(recentIds(),['receita-nova','compra-nova','parcela-antiga']);
+  assert.equal(JSON.stringify(ds),before,'Renderização não reordena nem altera os lançamentos');
+  assert.equal(JSON.stringify([...storage]),saved,'Renderização não grava alterações');
+});
+
+test('últimas transações mostram somente as cinco inclusões mais recentes do período e das categorias', () => {
+  const ds=dataset();
+  ds.transactions=Array.from({length:7},(_,i)=>tx('ordem'+i,{date:'2026-10-09'}));
+  ds.transactions.push(tx('outro-mes',{date:'2026-11-01'}),tx('outra-categoria',{category:'Saúde'}),
+    tx('conta-pendente',{paymentStatus:'pending'}));
+  saveBase(ds);api.setFilters({cats:new Set(['mercado'])});
+  api.renderRecentTransactions();
+  assert.deepEqual(recentIds(),['ordem6','ordem5','ordem4','ordem3','ordem2']);
+  api.setFilters({month:'2027-01'});api.renderRecentTransactions();
+  assert.deepEqual(recentIds(),[]);
+  assert.match(get('#dash-recent-list').innerHTML,/Nenhuma movimentação neste período/);
+});
+
+test('editar lançamento antigo não muda sua ordem de inclusão nem a ordem da tabela', () => {
+  const ds=dataset();ds.transactions=[tx('antigo',{date:'2026-10-02'}),tx('recente',{date:'2026-10-01'})];saveBase(ds);
+  api.openTxModal('antigo');get('#tx-desc').value='Descrição editada';get('#tx-date').value='2026-10-31';api.saveTxModal();
+  assert.deepEqual(recentIds(),['recente','antigo']);
+  api.setSort({key:'date',dir:-1});
+  assert.deepEqual(Array.from(api.sortTxs(api.tableTxs()),t=>t.id),['antigo','recente']);
+  api.refreshFromStore({force:true});api.renderRecentTransactions();
+  assert.deepEqual(recentIds(),['recente','antigo']);
+});
+
+test('inclusões manuais e importadas aparecem primeiro e preservam o conteúdo anterior', () => {
+  const ds=dataset();ds.transactions=[tx('original',{date:'2026-10-31'})];saveBase(ds);
+  const original=JSON.stringify(ds.transactions[0]);
+  api.openTxModal(null);get('#tx-date').value='2026-10-01';get('#tx-desc').value='Compra manual';get('#tx-amount').value='20';api.saveTxModal();
+  const manual=api.getDataset().transactions.at(-1);
+  assert.equal(recentIds()[0],manual.id);
+  assert.equal(api.addBulk([tx('lote',{desc:'Compra do lote',date:'2026-10-02'})]),1);
+  const bulk=api.getDataset().transactions.at(-1);
+  assert.equal(recentIds()[0],bulk.id);
+  assert.equal(api.appendImported([tx('importado',{account:'C6',desc:'Nova parcela importada',date:'2026-10-03',installment:'2/3'})]),1);
+  const imported=api.getDataset().transactions.at(-1);
+  assert.deepEqual(recentIds(),[imported.id,bulk.id,manual.id,'original']);
+  assert.equal(JSON.stringify(api.getDataset().transactions[0]),original);
+  api.refreshFromStore({force:true});api.renderRecentTransactions();
+  assert.deepEqual(recentIds(),[imported.id,bulk.id,manual.id,'original']);
+  assert.equal(api.getDataset().transactions.length,4);
+});
 
 test('digitar sugere a categoria e respeita escolhas explícitas, inclusive em leituras posteriores', () => {
   const ds = dataset();
