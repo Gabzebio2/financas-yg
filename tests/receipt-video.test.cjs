@@ -9,7 +9,7 @@ const file={type:'video/mp4',name:'movimentos.mp4',size:1000};
 test('leitura local recusa limites excedidos e formatos incompatíveis antes de abrir o vídeo',async()=>{
   for(const name of ['a.MP4','b.webm','c.MOV','d.m4v'])assert.ok(video.isVideo({name}));
   assert.equal(video.isVideo({name:'foto.png',type:'image/png'}),false);
-  for(const [data,code] of [[{size:0},'video_invalid'],[{size:250*1024*1024+1},'video_size'],
+  for(const [data,code] of [[{size:0},'video_invalid'],[{size:1024*1024*1024+1},'video_size'],
     [{type:'application/pdf'},'video_invalid'],[{type:'video/unsupported'},'video_invalid']]){
     await assert.rejects(video.parts({...file,...data}).next(),e=>e.message===code&&!!video.message(e));
   }
@@ -17,13 +17,13 @@ test('leitura local recusa limites excedidos e formatos incompatíveis antes de 
   assert.equal(video.message(Error('private detail')),'');
 });
 
-function player(metadata={},kind='same'){
+function player(metadata={},kind='same',options={}){
   const events={},videos=[],released=[],canvases=[];
   const emit=e=>queueMicrotask(()=>events[e]?.());
   const fake={
     videoWidth:360,videoHeight:720,duration:1,readyState:3,
     addEventListener:(k,f)=>events[k]=f,removeEventListener:k=>delete events[k],
-    set src(value){this.url=value;emit('loadeddata');},
+    set src(value){this.url=value;this.t=0;emit('loadeddata');},
     set currentTime(value){this.t=value;emit('seeked');},
     get currentTime(){return this.t||0;},
     removeAttribute(){delete this.url;},load(){this.stopped=true;},...metadata
@@ -32,23 +32,68 @@ function player(metadata={},kind='same'){
     if(tag==='video'){videos.push(fake);return fake;}
     assert.equal(tag,'canvas');
     const el={getContext:()=>({canvas:el,drawImage(){},getImageData(x,y,w,h){
-      return {data:Uint8ClampedArray.from({length:w*h*4},(_,i)=>i%8<4?225:0)};
-    }}),toDataURL:()=> 'data:image/jpeg;base64,/9j/2Q=='};
+      if(options.black?.(fake.currentTime))return {data:new Uint8ClampedArray(w*h*4)};
+      const d=new Uint8ClampedArray(w*h*4);
+      for(let i=0;i<d.length;i+=8)d[i+1]=225;
+      return {data:d};
+    }}),toDataURL:(_,q)=> options.encode?.(el.width,q)||'data:image/jpeg;base64,/9j/2Q=='};
     canvases.push(el);return el;
   }};
   const context={document,URL:{createObjectURL:()=> 'blob:synthetic',revokeObjectURL:url=>released.push(url)},
     setTimeout,clearTimeout,ScrollMatch:{describe:()=>({}),compare:()=>({kind,dy:-100})}};
   const api=vm.runInNewContext(source+'\nReceiptVideo;',context);
   function clean(){
-    assert.equal(videos.length,1);
+    assert.equal(videos.length,options.attempts||1);
     assert.equal(fake.muted,true);
     assert.equal(fake.stopped,true);
     assert.deepEqual(Object.keys(events),[]);
-    assert.deepEqual(released,['blob:synthetic']);
+    assert.deepEqual(released,videos.map(()=> 'blob:synthetic'));
     assert.ok(canvases.every(c=>c.width===1&&c.height===1));
   }
   return {api,clean};
 }
+test('vídeo de 63 MB com início preto localiza a primeira tela legível sem liberar nada antes do fim',async()=>{
+  const phases=[],times=[];
+  const {api,clean}=player({duration:4},'same',{black:t=>{times.push(t);return t<2;}});
+  const parts=[];
+  for await(const p of api.parts({...file,size:63000000},{onProgress:(value,phase)=>phases.push([value,phase])})){
+    assert.equal(phases.at(-1)[0],100);parts.push(p);
+  }
+  assert.equal(parts.length,1);
+  assert.ok(times.some(t=>t>=2&&t<=2.04));
+  assert.ok(phases.some(([,phase])=>phase==='search'));
+  clean();
+});
+test('tela toda preta, interrupção da sessão ou corte depois da abertura não liberam o lote',async()=>{
+  for(const mode of ['video_empty','video_cancelled','video_gap']){
+    let active=true;
+    const {api,clean}=player({duration:3},'uncertain',{black:t=>mode==='video_empty'||t<1});
+    await assert.rejects(api.parts(file,{isCurrent:()=>active,onProgress:(_,phase)=>{
+      if(mode==='video_cancelled'&&phase==='search')active=false;
+    }}).next(),e=>e.message===mode);
+    clean();
+  }
+});
+test('compacta arquivos acima de 250 MiB e só repete a leitura se o tamanho de saída exigir',async()=>{
+  for(const size of [250*1024*1024+1,1024*1024*1024,63000000]){
+    const renders=[];
+    const {api,clean}=player({videoWidth:1080,videoHeight:2160},'same',{
+      attempts:size===63000000?2:1,encode:(w,quality)=>{
+        renders.push([w,quality]);
+        if(w>900)return 'data:image/jpeg;base64,'+'a'.repeat(3600001);
+      }});
+    const out=[];
+    for await(const p of api.parts({...file,size}))out.push(p);
+    assert.equal(out.length,1);
+    assert.deepEqual(renders.at(-1),[size===63000000?720:900,.84]);
+    clean();
+  }
+});
+test('compactação insuficiente preserva o limite sem deixar passar páginas parciais',async()=>{
+  const {api,clean}=player({},'same',{attempts:2,encode:()=> 'data:image/jpeg;base64,'+'a'.repeat(3600001)});
+  await assert.rejects(api.parts(file).next(),/video_limit/);
+  clean();
+});
 test('um quadro estático gera uma imagem sem áudio e libera o vídeo e as superfícies',async()=>{
   const {api,clean}=player(),progress=[],parts=[];
   for await(const p of api.parts(file,{onProgress:n=>progress.push(n)}))parts.push(p);

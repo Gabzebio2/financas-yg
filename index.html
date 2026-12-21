@@ -19,6 +19,7 @@
 <link rel="stylesheet" href="css/design.css?v=20261117-arquivo-painel">
 <link rel="stylesheet" href="css/whatsapp.css?v=20261023-pilot">
 <link rel="stylesheet" href="css/receipt-jobs.css?v=20261106-statement-coverage">
+<link rel="stylesheet" href="css/eleven-payouts.css?v=20261221-creditos">
 <link rel="stylesheet" href="css/workspace-review.css?v=instalacao-1">
 <link rel="stylesheet" href="css/dashboard-review.css?v=20261221-videos">
 <link rel="stylesheet" href="css/entry-review.css?v=20261117-arquivo-painel">
@@ -383,6 +384,55 @@
       <div class="weekly-heading"><h2 id="weekly-title">Receitas da empresa</h2><button type="button" class="btn btn-primary btn-sm" id="weekly-edit">Anotar semana</button></div>
       <div id="weekly-content"></div>
       <div class="weekly-file-row"><div><strong>Planilha semanal</strong><small>Ganhos por conta</small></div><button type="button" class="btn btn-ghost btn-sm" id="weekly-import">Importar planilha</button></div>
+      <section id="eleven-payouts" hidden aria-labelledby="eleven-title">
+        <div class="weekly-file-row">
+          <div><strong id="eleven-title">Repasses recebidos</strong><small id="eleven-status">Mercury · Gmail</small></div>
+          <button type="button" class="btn btn-ghost btn-sm" id="eleven-config" aria-controls="eleven-options" aria-expanded="false">Conectar Gmail</button>
+        </div>
+        <p id="eleven-msg" role="status"></p>
+        <div id="eleven-report" hidden>
+          <div class="eleven-summary">
+            <label>Semana de recebimento<select id="eleven-week"></select></label>
+            <strong id="eleven-total"></strong>
+          </div>
+          <ul id="eleven-lines"></ul>
+          <small>O dia é o da chegada do aviso no Paraguai. Os repasses ficam separados dos ganhos da planilha e do saldo.</small>
+        </div>
+        <div id="eleven-options" hidden>
+          <div class="eleven-box">
+            <h3>Contas da planilha</h3>
+            <p>Vincule o nome que vem depois de ELEVENN à conta correta. O vínculo vale para todo o histórico desse nome.</p>
+            <ul id="eleven-routes"></ul>
+            <form id="eleven-map">
+              <label>Nome no aviso<input id="eleven-alias" maxlength="64" required autocomplete="off" placeholder="Após ELEVENN"></label>
+              <label>Conta semanal<select id="eleven-account" required></select></label>
+              <button type="submit" class="btn btn-primary btn-sm" id="eleven-save">Vincular</button>
+            </form>
+            <small id="eleven-no-accounts" hidden>Importe a planilha ou anote a primeira semana e sincronize a pasta para ver as contas.</small>
+          </div>
+          <details class="eleven-box" id="eleven-start">
+            <summary>Conectar o Gmail que recebe os pagamentos</summary>
+            <p>Configure uma vez pelo computador. O Google verifica os novos avisos a cada hora, mesmo com o app fechado. Os antigos servem apenas para testar.</p>
+            <ol>
+              <li>No <a href="https://mail.google.com/" target="_blank" rel="noopener noreferrer">Gmail</a>, crie um filtro com <strong>De</strong> igual a <code>hello@mercury.com</code> e <strong>Assunto</strong> igual a <code>received "from ELEVENN"</code>. Aplique o marcador <code>Eleven-Repasses</code> também aos avisos existentes.</li>
+              <li>Crie um <a href="https://script.google.com/home/projects/create" target="_blank" rel="noopener noreferrer">projeto privado no Google Apps Script</a> nesse mesmo Gmail. Em Configurações do projeto, ative a exibição de <code>appsscript.json</code>. No editor, substitua o conteúdo de cada arquivo e salve.
+                <div class="eleven-actions"><button type="button" class="btn btn-ghost btn-sm" id="eleven-manifest">Copiar appsscript.json</button><button type="button" class="btn btn-ghost btn-sm" id="eleven-script">Copiar Code.gs</button></div>
+                <textarea id="eleven-manual" hidden readonly aria-label="Conteúdo para copiar"></textarea>
+              </li>
+              <li>Em Configurações do projeto, adicione uma propriedade do script chamada <code>BENEFICIARIO</code> com o nome exato antes de “received”. Execute <strong>testarLeitura</strong> no editor e autorize o acesso no Google. O teste usa apenas cabeçalhos e não envia valores.</li>
+              <li>Após o teste, gere um código e salve-o na propriedade <code>CODIGO</code>. Execute <strong>instalar</strong> no editor. A ativação substitui a conexão anterior desta pasta e só inclui avisos novos.
+                <div class="eleven-actions"><button type="button" class="btn btn-primary btn-sm" id="eleven-pair">Gerar código</button><button type="button" class="btn btn-ghost btn-sm" id="eleven-check">Conferir conexão</button></div>
+                <div id="eleven-secret" hidden>
+                  <p>Este código vale por 30 minutos e só aparece aqui. Não compartilhe.</p>
+                  <div class="eleven-actions"><input id="eleven-key" type="password" readonly autocomplete="off" aria-label="Código de uso único"><button type="button" class="btn btn-ghost btn-sm" id="eleven-copy">Copiar código</button></div>
+                </div>
+              </li>
+            </ol>
+            <small>A permissão do Google abrange os cabeçalhos da caixa. O script consulta os avisos do marcador, sem abrir corpo ou anexos. O app recebe o nome após ELEVENN, a data, o valor e um resumo criptográfico do identificador do aviso.</small>
+          </details>
+          <div id="eleven-disconnect" hidden><p>Para parar, desconecte aqui e execute <strong>desinstalar</strong> no Apps Script. Os repasses existentes permanecem no histórico.</p><button type="button" class="btn btn-ghost btn-sm" id="eleven-stop">Desconectar Gmail</button></div>
+        </div>
+      </section>
       <section id="stripe-test-row" hidden aria-labelledby="stripe-test-title">
         <div class="weekly-file-row">
           <div><strong id="stripe-test-title">Stripe <span>Teste</span></strong><small>Somente leitura, sem importar valores.</small></div>
@@ -789,7 +839,7 @@
     <p class="hint">Mantenha o app aberto até o fim do envio. Depois, acompanhe a leitura pelo sino. Para planilhas, use Incluir após a prévia.</p>
     <details class="batch-file-limits"><summary>Como gravar um extrato longo</summary>
       <p class="hint">Grave só a tela do extrato. Inclua a data completa e role devagar de cima para baixo, sem voltar, pular ou trocar de tela. Pare um instante na última operação. Evite mostrar senhas, códigos e notificações.</p>
-      <p class="hint">Envie um vídeo por vez, com até 5 minutos e 250 MB. Recomendamos MP4 (H.264). O aparelho prepara imagens para a leitura privada. O vídeo original e o áudio ficam no aparelho.</p>
+      <p class="hint">Envie um vídeo por vez, com até 5 minutos e 1 GB. Recomendamos MP4 (H.264). O app compacta os trechos do extrato no aparelho. O vídeo original e o áudio ficam com você.</p>
     </details>
     <p id="batch-phases" role="status" aria-live="polite" style="white-space:pre-line"></p>
       <button type="button" class="btn btn-ghost hidden" id="btn-batch-retry">Continuar leitura</button>
@@ -979,18 +1029,19 @@
 <script src="js/importer.js?v=20261117-comprovante"></script>
 <script src="js/weekly-revenue.js?v=20261221-integridade"></script>
 <script src="js/stripe-test.js?v=20261221-videos"></script>
-<script src="js/business.js?v=20261221-integridade"></script>
+<script src="js/business.js?v=20261221-creditos"></script>
 <script src="js/dashboard.js?v=20261221-videos"></script>
 <script src="js/scroll-match.js?v=20261221-videos"></script>
-<script src="js/receipt-video.js?v=20261221-videos"></script>
+<script src="js/receipt-video.js?v=20261221-creditos"></script>
 <script src="js/receipt.js?v=20261221-videos"></script>
-<script src="js/batch.js?v=20261221-videos"></script>
+<script src="js/batch.js?v=20261221-creditos"></script>
 <script src="js/cloud-repair.js?v=20261023-guarani"></script>
 <script src="js/folder-cleanup.js?v=20261023-guarani"></script>
 <script src="js/cloud-archive.js?v=20261117-revisao"></script>
 <script src="js/cloud-merge.js?v=20261117-revisao"></script>
 <script src="js/cloud.js?v=20261221-integridade"></script>
-<script src="js/receipt-jobs.js?v=20261221-videos"></script>
+<script src="js/eleven-payouts.js?v=20261221-creditos"></script>
+<script src="js/receipt-jobs.js?v=20261221-creditos"></script>
 <script src="js/navigation.js?v=voltar-1"></script>
 <script src="js/install.js?v=instalacao-1"></script>
 <script src="js/whatsapp.js?v=20261116-leitura"></script>

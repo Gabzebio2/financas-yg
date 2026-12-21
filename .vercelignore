@@ -11,6 +11,10 @@
 !/api/receipt.js
 !/api/stripe-test.js
 !/js/stripe-test.js
+!/js/eleven-payouts.js
+!/js/eleven-google.js
+!/js/eleven-mail-reader.js
+!/css/eleven-payouts.css
 !/api/whatsapp-config.js
 !/api/whatsapp.js
 !/css/design.css

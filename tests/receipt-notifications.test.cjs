@@ -9,7 +9,7 @@ function setup(initial=[],seen=new Map()){
  ctx.askConfirm=(title,text,callback)=>confirmations.push({title,text,callback});
  const originalFetch=ctx.fetch;ctx.fetch=async(url,opt)=>{const b=JSON.parse(opt.body);if(b.action==='discard'){requests.push(b);if(discardFailure)return {ok:false,json:async()=>({error:'service_unavailable'})};jobs=jobs.filter(j=>j.id!==b.id);return {ok:true,json:async()=>({discarded:true})};}return originalFetch(url,opt);};
  vm.runInContext(source+'\nthis.api=ReceiptJobs;',ctx);events.get('DOMContentLoaded')();
- return {node,requests,opened,confirmations,api:ctx.api,ctx,setJobs:v=>jobs=v,setUser:v=>user=v,setFolder:v=>folder=v,fail:()=>listFailure=true,failDiscard:()=>discardFailure=true};
+ return {node,requests,opened,confirmations,api:ctx.api,ctx,payoutsChanged:()=>events.get('fyg:payouts')(),setJobs:v=>jobs=v,setUser:v=>user=v,setFolder:v=>folder=v,fail:()=>listFailure=true,failDiscard:()=>discardFailure=true};
 }
 const job=(status='ready',id='test')=>({id,label:'Extrato fictício',status,uploaded:1,total_pages:2,first:2,second:1,expires_at:'2026-11-14',retry_count:0});
 test('sino abre diálogo, conta pendências e mostra progresso, resultado e confirmação de inclusão',async()=>{
@@ -213,4 +213,43 @@ test('importação desfeita admite reenvio e não abre parcelas antigas que havi
  const h=setup([{...job('committed'),document_notice:{undoneAt:'2026-11-07',included:3,matchedIds:['older'],printedIds:['older']}}]);
  await settle();const html=h.node('[data-jobs-list]').innerHTML;
  assert.match(html,/Importação desfeita/);assert.doesNotMatch(html,/Ver itens da fatura|Ver lançamentos/);
+});
+
+test('repasses atualizam o sino sem criar documentos e preservam as pendências ao abrir',async()=>{
+ const h=setup([job()]);await settle();
+ const list=h.node('[data-jobs-list]'),badge=h.node('#receipt-notification-count'),bell=h.node('#hero-notifications');
+ let unread=2;
+ h.ctx.fmtDate=paid=>paid.split('-').reverse().join('/');
+ h.ctx.ElevenPayouts={notices(owner,folder,open){
+  assert.equal(owner,'owner');assert.equal(folder,'folder');
+  if(open)unread=0;
+  return {unread,items:[{account:'Loja <A>',paid:'2026-12-20',cents:123456},{account:'Conta B',paid:'2026-12-18',cents:7}]};
+ }};
+ const count=h.requests.length;h.payoutsChanged();
+ assert.equal(h.requests.length,count);
+ assert.equal(badge.textContent,'3');assert.match(bell.attributes['aria-label'],/3 atualizações/);
+ assert.match(h.node('#receipt-notification-announcement').textContent,/2 novos repasses/);
+ assert.match(list.innerHTML,/Repasses recebidos/);assert.match(list.innerHTML,/Loja &lt;A>/);
+ assert.match(list.innerHTML,/20\/12\/2026/);assert.match(list.innerHTML,/1\.234,56 USD/);assert.match(list.innerHTML,/0,07 USD/);
+ assert.match(list.innerHTML,/Conferir e incluir/);
+ const writes=list.writes;await bell.fire('click');await settle();
+ assert.equal(unread,0);assert.equal(badge.textContent,'1');assert.equal(list.writes,writes);
+ assert.doesNotMatch(h.node('#receipt-notification-announcement').textContent,/repasse/);
+ assert(h.requests.every(({action})=>action==='list'));
+});
+
+test('repasses aparecem sem documentos, preservam erros e somem antes de abrir outra pasta ou conta',async()=>{
+ const h=setup();await settle();
+ const list=h.node('[data-jobs-list]'),badge=h.node('#receipt-notification-count');
+ h.ctx.fmtDate=paid=>paid.split('-').reverse().join('/');
+ h.ctx.ElevenPayouts={notices:(o,f,open)=>o==='owner'&&f==='folder'?
+  {unread:open?0:1,items:[{account:'Loja A',paid:'2026-12-01',cents:101}]}:null};
+ h.fail();await h.api.refresh();h.payoutsChanged();
+ assert.match(h.node('#receipt-jobs [data-jobs-error]').textContent,/Não foi possível conectar/);
+ assert.match(list.innerHTML,/Loja A/);assert.doesNotMatch(list.innerHTML,/Tudo em dia|data-job=|data-action=/);
+ assert.equal(badge.textContent,'1');
+ await h.node('#hero-notifications').fire('click');await settle();assert(badge.classList.contains('hidden'));
+ h.setFolder('outra');h.payoutsChanged();assert.doesNotMatch(list.innerHTML,/Loja A/);assert(!h.node('#receipt-jobs').open);
+ h.setFolder('folder');h.payoutsChanged();assert.match(list.innerHTML,/Loja A/);
+ h.setUser('outra-conta');h.payoutsChanged();assert.doesNotMatch(list.innerHTML,/Loja A/);assert(badge.classList.contains('hidden'));
 });

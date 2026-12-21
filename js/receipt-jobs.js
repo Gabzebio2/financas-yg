@@ -94,7 +94,8 @@ const ReceiptJobs=(()=>{
   check();return data;
  }
  async function pageInfo(part){
-  const bytes=Uint8Array.from(atob(part.data),c=>c.charCodeAt(0));
+  const raw=atob(part.data),bytes=new Uint8Array(raw.length);
+  for(let i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);
   const sha256=[...new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))].map(x=>x.toString(16).padStart(2,'0')).join('');
   return {mediaType:part.mediaType,bytes:bytes.length,sha256};
  }
@@ -186,27 +187,32 @@ const ReceiptJobs=(()=>{
    await refresh();return id;
   }catch(e){e.receiptJobCreated=created;throw e;}finally{uploading=false;}
  }
- function render(jobs){
+ function render(jobs,payoutsOnly=false){
   lastJobs=jobs;
   const panel=document.querySelector('#receipt-jobs');if(!panel)return;
   if(panel.open){
    jobs.filter(unread).forEach(j=>seenPhotos.add(j.id));
    try{localStorage.setItem(photoKey(),JSON.stringify([...seenPhotos].slice(-60)));}catch{}
   }
-  const pending=jobs.filter(j=>!finishedJob(j)||unread(j)).length;
+  // Os repasses são avisos de crédito, sem ações de inclusão ou exclusão de documentos.
+  const o=owner(),f=folder();
+  const payouts=o&&f&&typeof ElevenPayouts!=='undefined'?ElevenPayouts.notices(o,f,panel.open):null;
+  const items=payouts?.items||[],newPayouts=payouts?.unread||0;
+  const pending=jobs.filter(j=>!finishedJob(j)||unread(j)).length+newPayouts;
   const bell=document.querySelector('#hero-notifications'),badge=document.querySelector('#receipt-notification-count');
   if(badge){badge.textContent=pending>99?'99+':String(pending);badge.classList.toggle('hidden',!pending);}
-  const label=pending?`Notificações: ${pending} atualização(ões) de documentos`:'Notificações';
+  const label=pending?`Notificações, ${pending} ${pending===1?'atualização':'atualizações'}`:'Notificações';
   bell?.setAttribute('aria-label',label);
   const announcement=document.querySelector('#receipt-notification-announcement');
   const ready=jobs.filter(needsReview).length;
-  const notice=jobs.some(unread)?'Leitura concluída. Veja o resultado no sino.':ready?`${ready} documento(s) disponível(is) para incluir.`:'';
+  const documents=jobs.some(unread)?'Leitura concluída. Veja o resultado no sino.':ready?`${ready} documento(s) disponível(is) para incluir.`:'';
+  const notice=[documents,newPayouts===1?'Novo repasse recebido.':newPayouts?`${newPayouts} novos repasses recebidos.`:''].filter(Boolean).join(' ');
   if(announcement&&announcement.textContent!==notice)announcement.textContent=notice;
   const list=panel.querySelector('[data-jobs-list]');
-  panel.querySelector('[data-jobs-error]').textContent='';
+  if(!payoutsOnly)panel.querySelector('[data-jobs-error]').textContent='';
   const currentJobIds=Dashboard.receiptJobIds?.();
   const removed=new Set(jobs.filter(j=>j.document_notice?.undoneAt || (currentJobIds && j.status==='committed' && !j.photo_notice && !j.document_notice?.matchedIds?.length && (!j.document_notice||j.document_notice.included>0) && syncedJobs.has(j.id+':committed') && !currentJobIds.has(j.id))).map(j=>j.id));
-  const fingerprint=JSON.stringify([owner(),folder(),jobs,[...removed]]);if(fingerprint===rendered)return;rendered=fingerprint;
+  const fingerprint=JSON.stringify([o,f,jobs,[...removed],items]);if(fingerprint===rendered)return;rendered=fingerprint;
   const active=[],attention=[],finished=[];
   for(const job of jobs){
    if(job.status==='error'||job.status==='uploading'||needsReview(job)||(!removed.has(job.id)&&job.document_notice?.coverageIssue))attention.push(job);
@@ -253,7 +259,11 @@ const ReceiptJobs=(()=>{
   function section(group,title,entries){
    return entries.length?'<section class="doc-group doc-'+group+'"><h3>'+title+' <span>'+entries.length+'</span></h3>'+entries.map(j=>jobCard(j,group)).join('')+'</section>':'';
   }
-  list.innerHTML=section('active','Em andamento',active)+section('attention','Precisa de atenção',attention)+section('finished','Concluídos',finished)||
+  const transfers=items.length?'<section class="doc-group doc-finished"><h3>Repasses recebidos</h3>'+items.map(({account,paid,cents})=>{
+   const usd=(cents/100).toLocaleString('pt-BR',{minimumFractionDigits:2,maximumFractionDigits:2});
+   return `<article class="receipt-job"><div class="doc-job-title"><strong>${escapeHtml(account)}</strong><time datetime="${escapeHtml(paid)}">${escapeHtml(fmtDate(paid))}</time></div><p class="receipt-ready">${escapeHtml(usd)} USD</p></article>`;
+  }).join('')+'</section>':'';
+  list.innerHTML=section('active','Em andamento',active)+section('attention','Precisa de atenção',attention)+transfers+section('finished','Concluídos',finished)||
    `<div class="receipt-notifications-empty"><strong>${!owner()?'Entre na sua conta':!folder()?'Abra uma pasta':'Tudo em dia'}</strong>${!owner()?'Conecte sua conta para acompanhar seus documentos privados.':!folder()?'As notificações dos documentos aparecem na pasta em que você os enviou.':'Quando você enviar um comprovante, o andamento e o resultado aparecerão aqui.'}</div>`;
  }
  function closeNotifications(){const panel=document.querySelector('#receipt-jobs');if(panel?.open)panel.close();}
@@ -357,6 +367,10 @@ const ReceiptJobs=(()=>{
   refresh();
  });
  document.addEventListener('visibilitychange',refresh);
+ document.addEventListener('fyg:payouts',()=>{
+  if(owner()!==lastOwner||folder()!==lastFolder)refresh();
+  else render(lastJobs,true);
+ });
  document.addEventListener('fyg:cloudstate',()=>{if(owner()!==lastOwner||folder()!==lastFolder)refresh();});
  window.addEventListener('focus',refresh);window.addEventListener('online',refresh);
  return {submit,refresh,commit,discard,discardText,message,uploadMessage};

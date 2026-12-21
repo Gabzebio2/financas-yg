@@ -3,16 +3,16 @@
 // Build one continuous document from a local screen recording. Never upload
 // the video, its audio, file metadata or individual sampled frames.
 const ReceiptVideo = (() => {
-  const WIDTH=180, MAX_FILE=250*1024*1024, MAX_SECONDS=300;
+  const WIDTH=180, COMPACT_FILE=250*1024*1024, MAX_FILE=1024*1024*1024, MAX_SECONDS=300;
   const MAX_PAGES=120, MAX_BYTES=100000000, PAD=60, CAP=3000;
   const messages={
-    video_size:"O vídeo ultrapassa 250 MB. Exporte uma gravação menor ou divida o extrato.",
+    video_size:"O vídeo ultrapassa 1 GB. Divida a gravação para preparar o extrato no aparelho.",
     video_duration:"Envie até 5 minutos de gravação por vez.",
     video_invalid:"Não foi possível abrir o vídeo. Use uma gravação de tela em MP4 (H.264) ou WebM compatível com este navegador.",
     video_dimensions:"Resolução incompatível. Use uma gravação de tela legível, de até 4K, sem girar o aparelho.",
     video_gap:"A rolagem pulou uma parte do extrato. Grave de novo mais devagar, sem cortes, com as linhas sempre visíveis.",
     video_reverse:"O vídeo volta para cima. Grave do início ao fim, rolando o extrato em um só sentido.",
-    video_empty:"Não encontrei texto visível na gravação. Se o banco bloqueia a captura, envie o PDF do extrato.",
+    video_empty:"Não encontrei linhas legíveis nos quadros examinados. Reproduza a gravação na galeria. Se o extrato estiver oculto, envie o PDF do banco.",
     video_limit:"O extrato ficou longo demais para um envio. Divida a gravação em dois vídeos entre operações.",
     video_device:"Não foi possível preparar o vídeo neste aparelho. Tente uma gravação menor em MP4 ou envie o PDF.",
     video_cancelled:"Preparo cancelado. Nenhum trecho deste vídeo foi enviado."
@@ -60,12 +60,18 @@ const ReceiptVideo = (() => {
   function hasInk(ctx){
     const {width:w,height:h}=ctx.canvas;
     const pixels=ctx.getImageData(0,0,w,h).data;
-    let marks=0;
-    for(let y=Math.floor(h*.13);y<h*.90;y++){
+    let marks=0,rows=0;
+    for(let y=Math.floor(h*.09);y<h*.93;y++){
+      let edges=0;
       for(let x=5;x<w-5;x++){
         const i=(y*w+x)*4;
-        if(Math.abs(pixels[i+1]-pixels[i-3])>18&&++marks>40)return true;
+        // A low-contrast dark theme or coloured digits need not change green.
+        if(Math.abs(pixels[i+1]-pixels[i-3])>13 || Math.abs(pixels[i]-pixels[i-4])>16 ||
+           Math.abs(pixels[i+2]-pixels[i-2])>16)edges++;
       }
+      // A spinner, scroll thumb or horizontal rule alone is not a statement.
+      if(edges>=6){marks+=edges;rows++;}
+      if(marks>40&&rows>=3)return true;
     }
     return false;
   }
@@ -92,24 +98,24 @@ const ReceiptVideo = (() => {
     }
     return best;
   }
-  function composer(w,pool){
+  function composer(w,pool,compact){
     const buffer=canvas(w,CAP,pool),out=canvas(w,1,pool),probe=canvas(WIDTH,1,pool);
     const pages=[];
     let used=0,bytes=0;
     function save(end){
-      if(pages.length>=MAX_PAGES)throw Error("video_limit");
+      if(pages.length>=MAX_PAGES)throw Error("video_output_limit");
       out.canvas.height=end;
       out.drawImage(buffer.canvas,0,0,w,end,0,0,w,end);
       let data="";
-      for(const quality of [.91,.82,.74]){
+      for(const quality of compact?[.84,.78,.74]:[.91,.82,.74]){
         const url=out.canvas.toDataURL("image/jpeg",quality);
         if(!url.startsWith("data:image/jpeg;base64,"))throw Error("video_device");
         data=url.slice(23);
         if(data.length<=3600000)break;
       }
-      if(!data||data.length>3600000)throw Error("video_limit");
+      if(!data||data.length>3600000)throw Error("video_output_limit");
       bytes+=data.length*3/4;
-      if(bytes>MAX_BYTES)throw Error("video_limit");
+      if(bytes>MAX_BYTES)throw Error("video_output_limit");
       pages.push({data,height:end});
     }
     function append(source,start,end){
@@ -172,7 +178,7 @@ const ReceiptVideo = (() => {
     return {end:cut+dy,start:cut};
   }
 
-  async function prepare(file,options){
+  async function prepare(file,options,maxWidth){
     checkFile(file);
     const check=()=>{if(options.isCurrent&&!options.isCurrent())throw Error("video_cancelled");};
     check();
@@ -193,12 +199,12 @@ const ReceiptVideo = (() => {
       if(!Number.isFinite(duration)||duration<=0)throw Error("video_invalid");
       if(duration>MAX_SECONDS)throw Error("video_duration");
       if(W<240||H<240||W*H>9437184||Math.max(W,H)>4096||H/W>3.4||W/H>2.4)throw Error("video_dimensions");
-      const factor=Math.min(1,1080/W,2600/H);
+      const factor=Math.min(1,maxWidth/W,2600/H);
       const w=Math.round(W*factor),h=Math.round(H*factor),smallH=Math.round(WIDTH*h/w);
       const sample=canvas(WIDTH,smallH,pool),probe=canvas(WIDTH,1,pool),lines=canvas(WIDTH,1,pool);
       sample.imageSmoothingQuality="high";
       let prev=canvas(w,h,pool),next=canvas(w,h,pool);
-      const doc=composer(w,pool);
+      const doc=composer(w,pool,maxWidth<1080);
       const steps=Math.max(1,Math.ceil(duration*2)),end=Math.max(0,duration-.002);
       let reads=0;
       async function seek(t){
@@ -211,11 +217,41 @@ const ReceiptVideo = (() => {
         if(video.readyState<2||video.videoWidth!==W||video.videoHeight!==H)throw Error("video_dimensions");
         if(Math.abs(video.currentTime-t)>.12)throw Error("video_invalid");
       }
-      options.onProgress?.(0);
+      const progress=(percent,phase)=>options.onProgress?.(percent,phase||(maxWidth<1080?'compact':'prepare'));
+      progress(0);
       await seek(0);
       prev.drawImage(video,0,0,w,h);
       let prior=thumb(sample,prev.canvas),start=0,anchor=0;
-      if(!hasInk(sample))throw Error("video_empty");
+      const timeAt=i=>i===steps?end:Math.max(0,duration*i/steps-(i%2?.109:.016));
+      let first=0;
+      // Screen recorders can start with black frames. Search only before the
+      // first readable view. Never jump over a gap once a statement has begun.
+      if(!hasInk(sample)){
+        let blank=0,found=false;
+        const probeAt=async t=>{
+          await seek(t);
+          prev.drawImage(video,0,0,w,h);
+          prior=thumb(sample,prev.canvas);
+          return hasInk(sample);
+        };
+        for(first=1;first<=steps;first++){
+          const t=timeAt(first);
+          progress(Math.floor((first-1)*99/steps),'search');
+          if(!await probeAt(t)){blank=t;continue;}
+          // Refine the start so scrolling directly after the intro does not
+          // lose the first lines between two normal sampling positions.
+          let visible=t;
+          for(let k=0;k<5&&visible-blank>.04;k++){
+            const middle=(blank+visible)/2;
+            if(await probeAt(middle))visible=middle;else blank=middle;
+          }
+          if(!await probeAt(visible))throw Error("video_gap");
+          anchor=visible;found=true;
+          if(visible<t-.001)first--;
+          break;
+        }
+        if(!found)throw Error("video_empty");
+      }
       // Keep the last accepted view until enough *new* content accumulates.
       // Revisit intermediate timestamps if a quick gesture caused a jump.
       async function visit(t,last,depth=0){
@@ -246,21 +282,20 @@ const ReceiptVideo = (() => {
         start=seam.start;
         [prev,next]=[next,prev];prior=sig;anchor=t;
       }
-      for(let i=1;i<=steps;i++){
+      for(let i=first+1;i<=steps;i++){
         // Stagger timestamps deterministically: sampling a periodic list at
         // exactly one row per step can mistake movement for a pause. Avoid
         // common MP4 frame boundaries and always inspect the final frame.
-        const offset=i%2?.109:.016;
-        await visit(i===steps?end:Math.max(0,duration*i/steps-offset),i===steps);
-        options.onProgress?.(Math.floor(i*99/steps));
+        await visit(timeAt(i),i===steps);
+        progress(Math.floor(i*99/steps));
       }
       check();
       doc.append(prev.canvas,start,h);
       const result=doc.finish();
-      check();options.onProgress?.(100);
+      check();progress(100);
       return result;
     }catch(error){
-      if(message(error))throw error;
+      if(message(error)||error?.message==='video_output_limit')throw error;
       throw Error("video_device");
     }finally{
       if(video){video.removeAttribute("src");video.load();}
@@ -269,7 +304,15 @@ const ReceiptVideo = (() => {
     }
   }
   async function* parts(file,options={}){
-    const complete=await prepare(file,options);
+    // Work from the original file on disk. No second MP4, audio, upload or
+    // partial result. Retry only output pressure, never a discontinuity.
+    let complete;
+    try{complete=await prepare(file,options,file?.size>COMPACT_FILE?900:1080);}
+    catch(error){
+      if(error.message!=='video_output_limit')throw error;
+      try{complete=await prepare(file,options,720);}
+      catch(retry){if(retry.message==='video_output_limit')throw Error('video_limit');throw retry;}
+    }
     for(const part of complete){
       if(options.isCurrent&&!options.isCurrent())throw Error("video_cancelled");
       yield part;

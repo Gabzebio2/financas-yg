@@ -169,6 +169,7 @@ const BusinessPanel = (() => {
   }
   function render(ds){
     if(typeof StripeTest!=='undefined')StripeTest.render(ds);
+    if(typeof ElevenPayouts!=='undefined')ElevenPayouts.render(ds);
     const panel=el('weekly-panel');if(!panel)return;
     panel.classList.toggle('hidden',ds.profile!=='pj');
     if(currentId!==ds.id){

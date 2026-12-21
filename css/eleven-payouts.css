@@ -1,0 +1,35 @@
+#eleven-payouts {min-width:0;overflow-wrap:anywhere}
+#eleven-payouts [hidden],#eleven-payouts[hidden],#eleven-msg:empty {display:none!important}
+#eleven-payouts h3 {font-size:1rem;margin:0}
+#eleven-payouts small,#eleven-payouts p {display:block;font-size:.86rem;color:var(--text-soft);line-height:1.55;margin:.3rem 0}
+#eleven-payouts #eleven-msg {color:var(--text);margin:10px 0}
+#eleven-payouts #eleven-report,.eleven-box {background:var(--card-2);padding:16px;border-radius:14px;margin:12px 0}
+.eleven-summary,#eleven-map,.eleven-actions {display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+#eleven-payouts label {flex:1 1 150px;display:grid;gap:6px;min-width:0;color:var(--text-soft);font-size:.84rem}
+#eleven-payouts :is(input,select,textarea) {color:var(--text);font:inherit;font-size:1rem;min-width:0;width:100%;border-radius:10px;background:var(--input-bg);border:1px solid var(--border);padding:.55rem .65rem;min-height:42px}
+#eleven-payouts button {min-height:42px;white-space:normal}
+.eleven-summary {justify-content:space-between;align-items:flex-end}
+.eleven-summary label {max-width:300px}
+#eleven-total {font-size:clamp(1.2rem,2.5vw,1.55rem);color:var(--green);font-variant-numeric:tabular-nums}
+#eleven-payouts ul {list-style:none;margin:10px 0;padding:0}
+#eleven-payouts ul li {display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 0;flex-wrap:wrap;border-bottom:1px solid var(--border);font-size:.93rem}
+#eleven-payouts li div {min-width:0}
+#eleven-payouts li small {margin:0}
+#eleven-payouts li>strong {font-variant-numeric:tabular-nums}
+#eleven-map {align-items:flex-end}
+#eleven-start summary {cursor:pointer;font-weight:600;line-height:1.4}
+#eleven-start ol {margin:14px 0;padding-inline-start:1.3rem;line-height:1.58;font-size:.91rem}
+#eleven-start li+li {margin-top:12px}
+#eleven-start a {color:var(--primary-text);text-underline-offset:3px}
+#eleven-start code {font-family:inherit;font-weight:700}
+#eleven-start .eleven-actions {margin:10px 0}
+#eleven-key {flex:1 1 120px}
+#eleven-manual {height:9rem}
+@media(max-width:600px){
+ #eleven-payouts .weekly-file-row {display:flex;flex-wrap:wrap;gap:10px}
+ #eleven-payouts #eleven-report,.eleven-box {padding:12px}
+ #eleven-map,.eleven-summary {display:grid;grid-template-columns:minmax(0,1fr)}
+ #eleven-start ol {padding-inline-start:1rem}
+ #eleven-start button {width:100%}
+ #eleven-payouts label {max-width:100%}
+}

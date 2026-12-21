@@ -837,8 +837,9 @@ const Batch = (() => {
     if(documentTasks.some(t=>!t.result)){setStatus('Conclua a leitura atual antes de anexar mais arquivos.','err');return;}
     const isCurrent=()=>version===generation && !$("#modal-batch").classList.contains("hidden") &&
       Dashboard.getImportTargetId()===targetId && (Cloud.getFolderOwner ? Cloud.getFolderOwner() : Cloud.getSyncState().owner)===targetOwner;
-    const videoOptions=video?{isCurrent,onProgress:percent=>{
-      if(isCurrent())setStatus('Preparando vídeo neste aparelho · '+Math.round(percent)+'%. Mantenha o app aberto.');
+    const videoOptions=video?{isCurrent,onProgress:(percent,phase)=>{
+      const task=phase==='search'?'Procurando o início do extrato':phase==='compact'?'Compactando o extrato neste aparelho':'Preparando vídeo neste aparelho';
+      if(isCurrent())setStatus(task+' · '+Math.round(percent)+'%. Mantenha o app aberto.');
     }}:{};
     if(video){
       if(!targetOwner||!targetId||!isCurrent()||!Cloud.ownsFolder(targetId)){
