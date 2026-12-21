@@ -23,6 +23,37 @@ test('a data impressa vale até o próximo grupo; a última saída SPI é inclu�
   assert.deepEqual(entries.map(e=>e.tx.amount),amounts);assert(entries.every(e=>e.tx.date==='2026-11-03'&&!e.tx.dateEstimated&&e.tx.type==='despesa'&&e.tx.currency==='PYG'));
   assert.deepEqual(calls.map(c=>c.model),['gpt-6-luna','gpt-6.1-terra']);
 });
+test('Ether.fi mantém o mês abreviado entre recortes, a multiplicidade e os débitos em USD separados do cashback',async t=>{
+  const instructions=[];
+  const purchase=y=>row('Loja fictícia',50000,y,{instituicao:'Ether.fi',evidencia:'PENDENTE',
+    cobranca:{valor:7.25,moeda:'USD',origem:'usd_abaixo_local'},cashback:{valor:0.17,moeda:'USD'}});
+  const sample={...raw([purchase(80),purchase(230),row('Depósito',12.34,800,{tipo:'receita',instituicao:'Ether.fi',moeda:'USDC'})],
+    [h('nov. 30, 2026',650)],{movimentosVisiveis:4}),cartao:'Ether.fi',
+    excluidos:[{descricao:'Resgate ETHFI',motivo:'cashback',operacao:true,explicacao:'Recompensa',linhas:[],posicaoValor:420}]};
+  t.mock.method(global,'fetch',async(_,init)=>{
+    instructions.push(JSON.parse(init.body).instructions);
+    return {ok:true,json:async()=>({status:'completed',output:[{content:[{type:'output_text',text:JSON.stringify(sample)}]}]})};
+  });
+  const firstPage=visualReading(raw([purchase(400)],[h('dez. 20, 2026',100)]),
+    {pageStart:1,pageEnd:1,totalPages:2,imageSlice:{height:2100,before:0,after:60}},null);
+  const args={image:{media_type:'image/jpeg',data:'synthetic'},categories:['Outros','Receita'],cards:['Ether.fi'],
+    context:{pageStart:2,pageEnd:2,totalPages:2,imageSlice:{height:2100,before:60,after:0}},
+    previousHeading:firstPage.visualContext.lastHeading};
+  const first=await readPage(args,'test'),second=await readPage({...args,first},'test');
+  assert.equal(second.verified,true);
+  const plan=photoPlan(second,args.context,args.categories);
+  assert.equal(plan.excluded,1);
+  assert.deepEqual(plan.entries.map(({tx})=>[tx.date,tx.account,tx.type,tx.amount,tx.currency]),[
+    ['2026-12-20','Ether.fi','despesa',7.25,'USD'],['2026-12-20','Ether.fi','despesa',7.25,'USD'],
+    ['2026-11-30','Ether.fi','receita',12.34,'USDC']]);
+  assert.deepEqual(plan.entries[0].tx.cashback,{amount:0.17,currency:'USD'});
+  assert.equal(plan.entries[0].tx.sourceEvidence,'PENDENTE');
+  assert.equal(instructions.length,2);
+  for(const s of instructions){
+    assert.match(s,/ACH em USD.*USDC conta uma vez em USD/);
+    assert.match(s,/Saque em BRL.*vínculo explícito/);
+  }
+});
 test('troca silenciosa de uma linha intermediária por outra não passa mesmo se a contagem for igual',()=>{
   const first={itens:['A','B','SPI'].map(s=>row(s,3,300))};
   const second={itens:['A','C','SPI'].map(s=>row(s,3,300)),excluded:[]};

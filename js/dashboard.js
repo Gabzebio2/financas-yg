@@ -2372,6 +2372,10 @@ const Dashboard = (() => {
 
     $("#tx-amount").value = isEdit ? fmtMoneyInput(tx.amount, txCurCode, $("#tx-amount")) : "";
     $("#tx-desc").value = isEdit ? tx.desc : (opts.desc || "");
+    const evidence = isEdit && typeof tx.sourceEvidence === "string" ? tx.sourceEvidence.trim().slice(0, 300) : "";
+    $("#tx-evidence").open = false;
+    $("#tx-evidence").hidden = !evidence;
+    $("#tx-evidence-value").textContent = evidence;
     populateAccountSelect(isEdit && tx.account === "C6" && tx.c6Section === "transfer"
       ? C6_CHECKING : isEdit ? tx.account : null);
 

@@ -178,6 +178,83 @@ const ReceiptVideo = (() => {
     return {end:cut+dy,start:cut};
   }
 
+  // For uncertain thumbnails, preserve every vertical pixel while reducing
+  // the width. A small touch dot has little weight next to several lines of
+  // text. Do not erase, fill or synthesize any part of the actual statement.
+  function profile(ctx,source){
+    const h=source.height,w=144,bins=32;
+    ctx.canvas.width=w;
+    ctx.canvas.height=h;
+    ctx.drawImage(source,0,0,w,h);
+    const pixels=ctx.getImageData(0,0,w,h).data,rows=new Uint8Array(h*bins),energy=new Float64Array(h);
+    for(let y=0;y<h;y++){
+      const pos=y*bins;
+      for(let x=8;x<w-8;x++){
+        const i=(y*w+x)*4;
+        const edge=Math.max(0,Math.abs(pixels[i+1]-pixels[i-3])-13);
+        const k=pos+Math.floor((x-8)/4);
+        if(edge>rows[k])rows[k]=edge;
+      }
+      for(let k=pos;k<pos+bins;k++)energy[y]+=rows[k]*rows[k];
+    }
+    return {rows,energy};
+  }
+  function align(ctx,left,right,scale){
+    const h=left.height,bins=32,a=profile(ctx,left),b=profile(ctx,right);
+    const border=Math.round(h*.09);
+    let lo=h,hi=0,difference=0,texture=0,ink=0;
+    for(let y=border;y<h-Math.round(h*.055);y++){
+      let diff=0;
+      for(let k=y*bins;k<(y+1)*bins;k++)diff+=(a.rows[k]-b.rows[k])**2;
+      difference+=diff;texture+=a.energy[y]+b.energy[y];
+      if(a.energy[y]+b.energy[y]>1800)ink++;
+      if(diff>12000){lo=Math.min(lo,y);hi=y+1;}
+    }
+    // A solid field or repeating texture offers no independent landmarks.
+    if(ink<h*.03||ink>h*.78)return null;
+    function pause(){
+      // A narrow touch marker can move while the statement is stationary.
+      // Even a single new text line near the edge must trigger refinement.
+      let changed=0;
+      for(let y=Math.floor(.03*h);y<h*.97;y++){
+        let width=0;
+        for(let i=y*bins;i<(y+1)*bins;i++)if(Math.abs(a.rows[i]-b.rows[i])>35)width++;
+        if(width>=6&&++changed>=Math.max(3,h*.004))return null;
+      }
+      return {kind:'same',dy:0};
+    }
+    const alike=1-difference/texture;
+    if(alike>.98&&texture>1000000)return pause();
+    if(hi-lo<h*.22)return null;
+    const top=Math.max(border,lo-6),bottom=Math.min(h-Math.round(h*.055),hi+6);
+    const limit=Math.min(Math.round(h*.55),Math.round(bottom-top-h*.25));
+    // Keep at least a quarter-screen in common. A candidate must explain
+    // both sides, including row edges that have no counterpart in the other.
+    const fits=[];
+    for(let d=-limit;d<=limit;d++){
+      const from=top+Math.max(0,-d),to=bottom-Math.max(0,d);
+      let total=0,dot=0,count=0,first=h,last=0;
+      for(let y=from;y<to;y+=4){
+        const i=y+d,p=a.energy[i]+b.energy[y];
+        if(p<1800)continue;
+        total+=p;
+        if(!a.energy[i]||!b.energy[y])continue;
+        let prod=0;
+        for(let j=y*bins;j<(y+1)*bins;j++)prod+=a.rows[j+d*bins]*b.rows[j];
+        dot+=prod;
+        if(prod>.39*p){count++;last=y;if(first===h)first=y;}
+      }
+      const score=2*dot/total;
+      if(total>800000&&count>14&&last-first>h*.12&&score>.6)fits.push({d,score});
+    }
+    fits.sort((x,y)=>y.score-x.score);
+    const best=fits[0],second=best&&fits.find(x=>Math.abs(x.d-best.d)>4);
+    // Reject competing offsets from repeated merchants or similar amounts.
+    if(!best||best.score<.964||second&&second.score>best.score-.015)return null;
+    if(!best.d)return pause();
+    return {kind:'move',dy:best.d/scale,subpixel:best.d/scale,top:top/scale,bottom:bottom/scale};
+  }
+
   async function prepare(file,options,maxWidth){
     checkFile(file);
     const check=()=>{if(options.isCurrent&&!options.isCurrent())throw Error("video_cancelled");};
@@ -202,6 +279,7 @@ const ReceiptVideo = (() => {
       const factor=Math.min(1,maxWidth/W,2600/H);
       const w=Math.round(W*factor),h=Math.round(H*factor),smallH=Math.round(WIDTH*h/w);
       const sample=canvas(WIDTH,smallH,pool),probe=canvas(WIDTH,1,pool),lines=canvas(WIDTH,1,pool);
+      const alignment=canvas(144,h,pool);
       sample.imageSmoothingQuality="high";
       let prev=canvas(w,h,pool),next=canvas(w,h,pool);
       const doc=composer(w,pool,maxWidth<1080);
@@ -254,14 +332,27 @@ const ReceiptVideo = (() => {
       }
       // Keep the last accepted view until enough *new* content accumulates.
       // Revisit intermediate timestamps if a quick gesture caused a jump.
-      async function visit(t,last,depth=0){
+      let previousTime=anchor,bounced=false;
+      async function visit(t,last,depth=0,refine=true){
         await seek(t);
         next.drawImage(video,0,0,w,h);
         const sig=thumb(sample,next.canvas);
-        const match=ScrollMatch.compare(prior,sig);
+        let match=ScrollMatch.compare(prior,sig);
+        if(match.kind==="uncertain"||match.kind==="move"&&match.dy<0){
+          const precise=align(alignment,prev.canvas,next.canvas,h/smallH);
+          if(precise)match=precise;
+          else if(match.kind==="move"&&-match.dy>smallH*.18)throw Error("video_reverse");
+          else match={kind:"uncertain"};
+        }
         if(match.kind==="same"){anchor=t;return;}
         if(match.kind==="move"&&match.dy<0){
-          if(-match.dy>Math.max(3,smallH*.025))throw Error("video_reverse");
+          // A short rebound may hide the last operation. Look for the
+          // furthest confirmed position, without appending the return trip.
+          if(-match.dy>smallH*.18)throw Error("video_reverse");
+          if(refine&&!bounced&&!depth&&t-previousTime>.08&&-match.dy>Math.max(3,smallH*.025)){
+            for(let step=1;step<=5;step++)await visit(previousTime+(t-previousTime)*step/5,true,depth,false);
+            bounced=true;
+          }
           return;
         }
         if(match.kind==="move"&&match.dy<smallH*.18&&!last&&!depth)return;
@@ -274,10 +365,11 @@ const ReceiptVideo = (() => {
           const interval=Math.min(.5,t-anchor);
           if(depth>=3||interval<.08)throw Error("video_gap");
           const mid=t-interval/2;
-          await visit(mid,false,depth+1);
-          await visit(t,last,depth+1);
+          await visit(mid,false,depth+1,false);
+          await visit(t,last,depth+1,false);
           return;
         }
+        bounced=false;
         doc.append(prev.canvas,start,seam.end);
         start=seam.start;
         [prev,next]=[next,prev];prior=sig;anchor=t;
@@ -287,6 +379,7 @@ const ReceiptVideo = (() => {
         // exactly one row per step can mistake movement for a pause. Avoid
         // common MP4 frame boundaries and always inspect the final frame.
         await visit(timeAt(i),i===steps);
+        previousTime=timeAt(i);
         progress(Math.floor(i*99/steps));
       }
       check();
