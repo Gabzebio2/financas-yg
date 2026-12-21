@@ -13,6 +13,16 @@ Deno.serve(async req=>{
  if(!req.headers.get('authorization')?.startsWith('Bearer ')&&!req.headers.has('x-receipt-wake'))return reply({error:'login_required'},401);
  try{
   const body=await readJobRequest(req);
+  if(body.action==='provider-status'){
+   const token=await backend.workerToken();
+   if(!token||!await verifyWake(req.headers.get('x-receipt-wake'),token,'receipt-provider-status'))return reply({error:'unauthorized'},401);
+   const result=await fetch('https://financas-yg.vercel.app/api/receipt-worker',{method:'POST',redirect:'error',
+    headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},body:'{"action":"provider-status"}',signal:AbortSignal.timeout(15000)});
+   if(!result.ok)return reply({state:'worker_unavailable'},503);
+   const {state,source}=await result.json();
+   if(!['primary','legacy'].includes(source)||!['available','missing','format','unauthorized','invalid_key','ip_denied','restricted','model_unavailable','unavailable'].includes(state))return reply({state:'worker_unavailable'},503);
+   return reply({state,source});
+  }
   if(body.action==='work'){
    const workerToken=await backend.workerToken();
    if(!workerToken||!(await sameSecret(req.headers.get('authorization')||'','Bearer '+workerToken)||await verifyWake(req.headers.get('x-receipt-wake'),workerToken)))return reply({error:'unauthorized'},401);
