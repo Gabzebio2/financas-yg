@@ -90,6 +90,51 @@ test('retomar documento privado restaura USD e cashback; só Incluir confirma na
   env.batch.save();await new Promise(resolve=>setImmediate(resolve));
   assert.equal(commits.length,1);assert.equal(commits[0].id,'private-job');assert.equal(commits[0].txs[0].currency,'USD');assert.equal(commits[0].txs[0].amount,8.78);assert.equal(commits[0].txs[0].cashback.amount,.08);assert.equal(synced,1);assert.equal(refreshed,1);assert.equal(env.savedCount(),0);
 });
+test('correção de foto só oferece as exceções desmarcadas e não inclui a primeira leitura outra vez',async()=>{
+ const commits=[];
+ const env=setup({ReceiptJobs:{commit:async(id,txs)=>{commits.push({id,txs});return {transactions:[{id:'receipt_photo_1'}]};},refresh(){}},
+   Cloud:{syncNow:async()=>true}});
+ env.context.Dashboard.showReceiptTransactions=()=>true;
+ env.context.Dashboard.existingTransactions=()=>[{id:'prior',date:'2026-01-31',desc:'Parecido',amount:25,currency:'BRL',type:'despesa',account:''}];
+ const data={itens:[item({descricao:'Exceção'})],excluded:[],avisos:[],partial:false,verified:true,reviewMode:'automatic',
+   ledger:{monetaryLines:0,accounted:0,missing:[]}};
+ const first={...data,itens:[item({descricao:'Já salvo'}),...data.itens]};
+ env.batch.open({backgroundJob:{job:{id:'photo',status:'ready',extra_rows:[],
+   photo_notice:{items:[{desc:'Já salvo'}],pending:[{name:'Exceção',reason:'Possível repetição'}]}},
+   pages:[{document_id:'doc',label:'Foto',context:{pageStart:1,pageEnd:1,totalPages:1},quick:true,first_result:first,result:data}]}});
+ assert.equal(env.node('#batch-details').open,true);assert.equal(env.node('#btn-batch-save').disabled,true);
+ assert.match(env.node('#batch-status').textContent,/fechar sem alterar/);assert.match(env.node('#batch-verification-title').textContent,/opcional/);
+ assert.match(env.node('#batch-tbody').innerHTML,/Exceção/);assert.doesNotMatch(env.node('#batch-tbody').innerHTML,/Já salvo|Leitura rápida validada|Selecionado para inclusão/);
+ assert.match(env.node('#batch-tbody').innerHTML,/Fora da seleção/);
+ env.batch.save();assert.equal(commits.length,0);
+ env.node('#batch-tbody').fire('change',{dataset:{i:'0'},checked:true,classList:{contains:c=>c==='batch-check'},closest:()=>env.node('#line')});
+ env.batch.save();await new Promise(resolve=>setImmediate(resolve));
+ assert.equal(commits.length,1);assert.equal(commits[0].id,'photo');
+ assert.deepEqual(Array.from(commits[0].txs,t=>t.desc),['Exceção']);
+});
+
+test('envio de foto com PDF usa filas separadas e informa qual parte falhou sem reenvio',async()=>{
+ const files=[{name:'Extrato.pdf',type:'application/pdf'},{name:'Foto.png',type:'image/png'}];
+ for(const fail of ['image/png','application/pdf',null]){
+  const sent=[];
+  const env=setup({Receipt:{documentReaderVersion:2,async *prepareParts(file){
+    yield {mediaType:file.type,data:'test',label:'Página 1',documentContext:{pageStart:1,pageEnd:1,totalPages:1}};
+  }},ReceiptJobs:{submit:async(tasks,extra,progress,options={})=>{
+    assert.equal(tasks.length,1);assert.equal(extra.length,0);
+    const type=tasks[0].part.mediaType;sent.push([type,!!options.photoAuto]);
+    if(type===fail)throw Object.assign(Error('upload_failed'),{receiptJobCreated:true});
+  },uploadMessage:()=> 'Retome pelo sino.'}});
+  await env.batch.openWithFiles(files);
+  assert.deepEqual(sent,fail==='image/png'?[['image/png',true]]:[['image/png',true],['application/pdf',false]]);
+  if(fail){
+   const msg=env.node('#batch-status').textContent;assert.match(msg,/Retome pelo sino/);
+   if(fail==='image/png'){assert.match(msg,/PDFs ainda não foram enviados/);assert.doesNotMatch(msg,/fotos já foram enviadas/);}
+   else assert.match(msg,/fotos já foram enviadas.*Não as reenvie.*PDFs não foi confirmado/);
+  }else assert(env.node('#modal-batch').classList.contains('hidden'));
+  assert.equal(env.savedCount(),0);
+ }
+});
+
 test('erro de confirmação mantém a prévia e permite repetir o mesmo job sem recriar lançamentos',async()=>{
  let attempts=0;const env=setup({ReceiptJobs:{commit:async()=>{attempts++;throw Error('network');},refresh(){}}});
  const data={itens:[item()],excluded:[],avisos:[],partial:false,verified:true,reviewMode:'automatic',ledger:{monetaryLines:0,accounted:0,missing:[]}};

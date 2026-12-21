@@ -18,16 +18,20 @@ module.exports = async (req, res) => {
     const channels = await wa.rest("/rest/v1/whatsapp_channels?select=phone_number_id,folder_id,enabled,allowed_senders&limit=1", { token: auth.token });
     const channel = channels?.[0];
     if (!channel) return res.status(200).json(prepared);
+    const scope = "phone_number_id=eq." + encodeURIComponent(channel.phone_number_id) +
+      "&folder_id=eq." + encodeURIComponent(channel.folder_id);
     const [folders, drafts] = await Promise.all([
       wa.rest("/rest/v1/pastas?id=eq." + encodeURIComponent(channel.folder_id) + "&select=id,name:data->>name", { token: auth.token }),
-      wa.rest("/rest/v1/whatsapp_inbox?status=in.(draft,error)&select=draft_id,folder_id,sender_e164,received_at,candidate,warnings,can_confirm,revision,lease_token,status&order=received_at.desc&limit=100", { token: auth.token }),
+      wa.rest("/rest/v1/whatsapp_inbox?" + scope + "&status=in.(draft,error)&select=draft_id,phone_number_id,folder_id,sender_e164,received_at,candidate,warnings,can_confirm,revision,lease_token,status&order=received_at.desc&limit=100", { token: auth.token }),
     ]);
-    const name = folders?.[0]?.name || "Pasta indisponível", configured = wa.ready(), enabled = channel.enabled === true;
+    const folder = folders?.find(f => f.id === channel.folder_id);
+    const name = folder?.name || "Pasta indisponível", configured = wa.ready(), enabled = channel.enabled === true;
+    const pending = folder ? (drafts || []).filter(d => d.phone_number_id === channel.phone_number_id && d.folder_id === folder.id) : [];
     return res.status(200).json({
-      configured: configured && wa.readingReady(), enabled, actionsReady: configured && enabled && !!folders?.length, webhookUrl: prepared.webhookUrl,
+      configured: configured && wa.readingReady(), enabled, actionsReady: configured && enabled && !!folder, webhookUrl: prepared.webhookUrl,
       readingReady:wa.readingReady(),
       channel: { phoneNumberId: channel.phone_number_id, folderId: channel.folder_id, folderName: name, senders: (channel.allowed_senders || []).map(wa.mask).map(masked => ({ masked })) },
-      pending: (drafts || []).map(d => ({ id: d.draft_id, status: "pending", summary: d.status === "error" ? "Leitura ainda não concluída" : d.lease_token ? "Preparando leitura…" : "Confira antes de registrar", createdAt: d.received_at, senderMasked: wa.mask(d.sender_e164), folderId: d.folder_id, folderName: name, transaction: d.candidate || {}, warnings: d.warnings || [], canConfirm: !d.lease_token && d.can_confirm && wa.canConfirm(d.candidate), revision: String(d.revision) })),
+      pending: pending.map(d => ({ id: d.draft_id, status: "pending", summary: d.status === "error" ? "Leitura ainda não concluída" : d.lease_token ? "Preparando leitura…" : "Confira antes de registrar", createdAt: d.received_at, senderMasked: wa.mask(d.sender_e164), folderId: d.folder_id, folderName: name, transaction: d.candidate || {}, warnings: d.warnings || [], canConfirm: !d.lease_token && d.can_confirm && wa.canConfirm(d.candidate), revision: String(d.revision) })),
     });
   } catch (error) {
     return res.status(error instanceof wa.Failure ? error.status : 503).json({ error: error instanceof wa.Failure ? error.code : "temporarily_unavailable" });

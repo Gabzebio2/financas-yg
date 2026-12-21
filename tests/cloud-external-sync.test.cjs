@@ -6,6 +6,138 @@ const path = require("node:path");
 const fixture = fs.readFileSync(path.join(__dirname, "cloud-recovery.test.cjs"), "utf8").split(/\r?\ntest\(/)[0];
 const { harness, seeded, copy, tx, deferred, settle, storedQueue } = new Function("require", "__dirname", fixture + "\nreturn { harness, seeded, copy, tx, deferred, settle, storedQueue };")(require, __dirname);
 
+// Reutiliza o DOM mínimo do painel e a nuvem simulada. As duas abas têm
+// memória independente e compartilham apenas localStorage e o servidor falso.
+function panelFor(h) {
+  const ui = fs.readFileSync(path.join(__dirname,"dashboard.test.cjs"),"utf8").split(/\r?\ntest\(/)[0];
+  const {api,get,ctx,vm} = new Function("require","__dirname",ui+"\nreturn {api,get,ctx,vm};")(require,__dirname);
+  ctx.localStorage = h.storage;
+  ctx.Date = h.context.Date;
+  ctx.Cloud = h.cloud;
+  h.context.Dashboard = vm.runInContext("Dashboard",ctx);
+  api.setDataset(vm.runInContext('Store.loadDataset("folder0001")',ctx));
+  api.setFilters({});
+  return {api,get};
+}
+
+test("moeda, lançamento manual e Desfazer preservam a gravação de outra aba antes e depois do evento storage", async () => {
+  for (const notify of [false,true]) for (const action of ["currency","add","undo"]) {
+    const a = await seeded(), b = harness({values:a.values,server:a.server});
+    b.login();
+    const {api,get} = panelFor(a);
+    if (action === "undo") {
+      api.getDataset().transactions[0].amount = 100;
+      api.saveCur();
+      assert.equal(await a.sync(),true);
+    } else if (action === "add") {
+      api.openTxModal(null);
+      get("#tx-desc").value = "Inclusão A";
+      get("#tx-amount").value = "24,00";
+      get("#tx-date").value = "2026-10-01";
+      get("#tx-cat").value = "Outros";
+    }
+    b.add("Inclusão B");
+    assert.equal(await b.sync(),true);
+    assert.equal(a.local().updatedAt,api.getDataset().updatedAt,"mesmo milissegundo");
+    if (notify) {
+      const key = "fyg:ds:folder0001";
+      a.context.window.fire("storage",{key,newValue:a.values.get(key)});
+      assert.equal(api.getDataset().transactions.length,2);
+      assert.equal(api.undoStack.length,0);
+    }
+    if (action === "undo") api.undo();
+    if (action === "add") api.saveTxModal();
+    if (action === "currency") get("#cur-menu").listeners.get("click")({
+      target:{closest:selector => selector === "[data-cur]" ? {dataset:{cur:"USD"}} : null}
+    });
+    assert.equal(await a.sync(),true);
+    const expected = action === "add" ? ["Base","Inclusão B","Inclusão A"] : ["Base","Inclusão B"];
+    for (const data of [a.local(),a.remote().data]) {
+      assert.deepEqual(Array.from(data.transactions,t=>t.desc),expected);
+      assert.equal(data.transactions[0].amount,action === "undo" ? 100 : 10);
+      assert.equal(data.displayCurrency,action === "currency" ? "USD" : "BRL");
+    }
+  }
+});
+
+test("edição antiga não reverte o valor e a data alterados com o formulário aberto", async () => {
+  const a = await seeded(), b = harness({values:a.values,server:a.server});
+  b.login();
+  const {api,get} = panelFor(a);
+  api.openTxModal("transaction1");
+  get("#tx-desc").value = "Descrição local";
+  const other = b.local();
+  Object.assign(other.transactions[0],{amount:999,date:"2026-10-20"});
+  b.Store.saveDataset(other);
+  assert.equal(await b.sync(),true);
+  const expected = copy(a.remote().data.transactions);
+  api.saveTxModal();
+  assert.match(get("#toast").textContent,/mudou/);
+  assert.equal(await a.sync(),true);
+  assert.deepEqual(copy(a.local().transactions),expected);
+  assert.deepEqual(a.remote().data.transactions,expected);
+});
+
+test("um SELECT atrasado não desfaz uma confirmação de edição ou exclusão em outra aba", async () => {
+  for (const remove of [false,true]) {
+    const a = await seeded(), b = harness({values:a.values,server:a.server});
+    b.login();
+    const gate = deferred();
+    a.server.holdSelect = gate;
+    const pending = a.sync();
+    await settle();
+    if (remove) b.Store.deleteDataset("folder0001");
+    else b.add("Inclusão B");
+    assert.equal(await b.sync(),true);
+    const local = copy(b.local()), base = storedQueue(b).base;
+    gate.resolve();
+    assert.equal(await pending,true);
+    assert.deepEqual(copy(a.local()),local);
+    assert.deepEqual(storedQueue(a).base,base);
+    assert.equal(a.cloud.getSyncState().pendingCount,0);
+  }
+});
+
+test("excluir a pasta exige nova confirmação se outra aba adicionou lançamentos enquanto o aviso estava aberto", async () => {
+  const a = await seeded(), b = harness({values:a.values,server:a.server});
+  b.login();
+  const doc = a.context.document;
+  doc.handlers.get("DOMContentLoaded")[0]();
+  doc.querySelector("#modal-confirm-text").style = {};
+  const requestDelete = () => a.nodes.get("#folders-grid").fire("click",{
+    stopPropagation(){},
+    target:{closest:selector => selector === ".folder-card" ? {dataset:{id:"folder0001"}}
+      : selector === "[data-action]" ? {dataset:{action:"delete"}} : null}
+  });
+  requestDelete();
+  b.add("Inclusão B");
+  assert.equal(await b.sync(),true);
+  a.nodes.get("#btn-confirm-ok").fire("click");
+  assert.equal(await a.sync(),true);
+  assert.equal(a.local().transactions.length,2);
+  assert.equal(a.remote().data.transactions.length,2);
+  requestDelete();
+  a.nodes.get("#btn-confirm-ok").fire("click");
+  assert.equal(await a.sync(),true);
+  assert.equal(a.local(),null);
+  assert.equal(a.remote(),undefined);
+});
+
+test("uma pasta excluída por outra aba não é recriada por Desfazer", async () => {
+  const a = await seeded(), b = harness({values:a.values,server:a.server});
+  b.login();
+  const {api} = panelFor(a);
+  api.getDataset().transactions[0].amount = 50;
+  api.saveCur();
+  assert.equal(await a.sync(),true);
+  b.Store.deleteDataset("folder0001");
+  assert.equal(await b.sync(),true);
+  api.undo();
+  assert.equal(a.local(),null);
+  assert.equal(await a.sync(),true);
+  assert.equal(a.remote(),undefined);
+});
+
 function appendExternal(h, number = 1) {
   const row = h.remote();
   row.data.transactions.push({ ...tx("Inclusão externa " + number, number + 100), id: "wa_" + String(number).padStart(32, "0") });

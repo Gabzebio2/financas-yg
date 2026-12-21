@@ -234,7 +234,7 @@ async function notifyDraft(event, id) {
   const markNotified = () => serviceCall("notified", { ...scope, revision: item.revision }, () => rest("/rest/v1/whatsapp_inbox?draft_id=eq." + encodeURIComponent(id) + "&revision=eq." + item.revision, { service: true, method: "PATCH", body: { notified_revision: item.revision } }));
   const tx = item.candidate;
   if (!item.can_confirm || !canConfirm(tx)) { if (await sendText(event, "Ainda não registrei este item. " + (item.warnings || []).slice(0, 3).join(" ") + "\nConfira ou rejeite o rascunho no app e envie novamente com os dados completos.\n" + SITE)) await markNotified(); return; }
-  const summary = `${tx.type === "receita" ? "Receita" : "Despesa"}: ${tx.amount} ${tx.currency}\n${tx.desc}\nData: ${tx.date}\nCategoria: ${tx.category}${tx.account ? "\nConta: " + tx.account : ""}\n\nConfira antes de salvar na CASINHA. ${item.warnings?.length ? item.warnings.join(" ") : ""}`;
+  const summary = `${tx.type === "receita" ? "Receita" : "Despesa"}: ${tx.amount} ${tx.currency}\n${tx.desc}\nData: ${tx.date}\nCategoria: ${tx.category}${tx.account ? "\nConta: " + tx.account : ""}\n\nConfira antes de salvar na pasta vinculada. ${item.warnings?.length ? item.warnings.join(" ") : ""}`;
   const sent = await send(event, { type: "interactive", interactive: { type: "button", body: { text: summary.slice(0, 1024) }, action: { buttons: [
     { type: "reply", reply: { id: `confirm:${id}:${item.revision}`, title: "Confirmar" } }, { type: "reply", reply: { id: `reject:${id}:${item.revision}`, title: "Não registrar" } },
   ] } } });
@@ -248,7 +248,7 @@ async function handleEvent(event) {
     try {
       const result = await rpc("wa_decide", { p_draft_id: match[2], p_revision: Number(match[3]), p_action: match[1], p_phone_number_id: phone, p_sender_e164: sender });
       if (result?.draftId !== match[2] || result.status !== (match[1] === "confirm" ? "confirmed" : "rejected")) fail("invalid_database_response");
-      await sendText(event, result.status === "confirmed" ? "Lançamento salvo na CASINHA. O app será atualizado ao sincronizar.\n" + SITE : "Rascunho rejeitado. Nenhum lançamento foi adicionado.");
+      await sendText(event, result.status === "confirmed" ? "Lançamento salvo na pasta vinculada. O app será atualizado ao sincronizar.\n" + SITE : "Rascunho rejeitado. Nenhum lançamento foi adicionado.");
     } catch (error) {
       if (error.status === 403 || error.code === "draft_not_found" || error.code === "channel_disabled") return;
       if (error.status === 409) { await sendText(event, "Este rascunho mudou ou já foi decidido. Confira a situação atual no app: " + SITE); return; }
@@ -271,7 +271,7 @@ async function handleEvent(event) {
   // a worker reclaiming an expired lease must not announce the receipt again.
   if (claim.revision === 1 && !event.selfChat && message.type !== "audio") {
     try {
-      await sendText(event, "Recebi! Vou ler os dados e te enviar uma prévia. Quando você confirmar, salvo o lançamento na CASINHA.");
+      await sendText(event, "Recebi! Vou ler os dados e te enviar uma prévia. Quando você confirmar, salvo o lançamento na pasta vinculada.");
     } catch {
       console.error("whatsapp.receipt_notice_failed");
       // A failed reply must not prevent the draft from reaching the app.

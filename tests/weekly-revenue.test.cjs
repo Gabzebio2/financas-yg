@@ -25,6 +25,51 @@ test('aba só com acumulados usa variações e não interpreta lacunas como zero
   const p=weekly.parse(workbook([['','Até 19/01','Até 12/01','Até 05/01'],['Conta A',40,30,20],['Conta B',10,null,8]]),2026,X);
   assert.deepEqual(p.entries.map(x=>x.amount),[10,10]);assert(p.snapshots);
 });
+test('acumulados em ambas as ordens mantêm o sinal e a data, inclusive na troca de ano',()=>{
+  for(const dates of [['07/11/2026','14/11/2026','21/11/2026'],['07/11','14/11','21/11'],['25/12','01/01','08/01']]){
+    const expected=dates[0]==='25/12'?['2026-01-01','2026-01-08']:['2026-11-14','2026-11-21'];
+    for(const reverse of [false,true]){
+      const ordered=list=>reverse?list.slice().reverse():list;
+      const p=weekly.parse(workbook([['',...ordered(dates).map(d=>'Até '+d)],['Loja',...ordered([10,12,30])],
+        ['Reversão',...ordered([20,17,20])]]),2026,X);
+      assert.deepEqual(p.entries.map(x=>[x.date,x.amount]),[[expected[0],2],[expected[1],18],[expected[0],-3],[expected[1],3]]);
+    }
+  }
+  assert.throws(()=>weekly.parse(workbook([['','Até 07/11','Até 07/11'],['Loja',5,10]]),2026,X),/repetidas/);
+  assert.throws(()=>weekly.parse(workbook([['','Até 31/02/2026','Até 07/03/2026'],['Loja',5,10]]),2026,X),/inválidas/);
+});
+test('importação, reimportação, edição e soma preservam as seis casas de USDC e USDT',()=>{
+  for(const currency of ['USDC','USDT']){
+    const p=weekly.parse(workbook([['','01 a 07/11','08 a 14/11'],['Loja',12.345678,0.000001]]),2026,X,currency);
+    assert.deepEqual(p.entries.map(x=>x.amount),[12.345678,0.000001]);
+    const ds={transactions:[]},makeId=()=>String(ds.transactions.length+1);
+    assert.equal(weekly.apply(ds,p.entries,currency,true,makeId).added,2);
+    assert.equal(weekly.apply(ds,p.entries,currency,true,makeId).updated,0);
+    const model=weekly.periodModel(ds.transactions,currency);
+    const total=weekly.selectionSummary(model,model.dates);
+    assert.equal(total.total/model.scale,12.345679);assert.equal(total.rows[0][1],12345679);
+    weekly.apply(ds,[{...p.entries[1],amount:-0.000002}],currency,false,makeId);
+    assert.equal(ds.transactions[1].amount,0.000002);assert.equal(ds.transactions[1].type,'despesa');
+    const snap=weekly.parse(workbook([['','Até 07/11','Até 14/11'],['Loja',12.345678,12.345679]]),2026,X,currency);
+    assert.equal(snap.entries[0].amount,0.000001);
+  }
+});
+test('valores que excedem a unidade ou o limite da moeda não entram no lote',()=>{
+  const sample=amount=>workbook([['','01 a 07/11','08 a 14/11'],['Loja',12,amount]]);
+  const bytes=X.write(sample(1e308),{type:'buffer',bookType:'xlsx'});
+  assert.throws(()=>weekly.parse(X.read(bytes,{type:'buffer'}),2026,X,'USD'),/fora do limite/);
+  assert.throws(()=>weekly.parse(sample(0.001),2026,X,'BRL'),/2 casas/);
+  assert.throws(()=>weekly.parse(sample(0.0000001),2026,X,'USDC'),/6 casas/);
+  assert.equal(weekly.parse(sample(0.1+0.2),2026,X,'USD').entries[1].amount,0.3);
+  for(const currency of ['PYG','CLP']){
+    assert.throws(()=>weekly.parse(sample('1.234'),2026,X,currency),/inteiros/);
+    assert.equal(weekly.parse(sample(1234),2026,X,currency).entries[1].amount,1234);
+  }
+  const ds={transactions:[]},rows=weekly.parse(sample(10),2026,X).entries;
+  rows[1].amount=Infinity;
+  assert.throws(()=>weekly.apply(ds,rows,'USD',true,()=>1),/fora do limite/);
+  assert.deepEqual(ds.transactions,[]);
+});
 test('reimportar atualiza uma célula existente e preserva ganhos corrigidos e semanas novas anotadas no app',()=>{
   let id=0;const ds={transactions:[]},mk=()=>String(++id),row={account:'Loja',date:'2026-10-26',amount:10};
   weekly.apply(ds,[row],'USD',true,mk);weekly.apply(ds,[row],'USD',true,mk);

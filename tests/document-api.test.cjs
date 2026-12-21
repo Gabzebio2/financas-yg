@@ -26,3 +26,28 @@ test('contexto de cabeçalho só acompanha continuação PDF e respeita limite d
  const e=setup();assert.equal((await e.invoke(continuation)).code,200);assert.equal(e.calls[1].value.sourceHeader,'YWJj');
  for(const b of [{...input(),sourceHeader:'YWJj'},{...continuation,sourceHeader:'not base64'},{...continuation,sourceHeader:'Y'.repeat(262145)},{...continuation,documentContext:{pageStart:1,pageEnd:1,totalPages:2}}]){const s=setup();assert.equal((await s.invoke(b)).code,400);assert.equal(s.calls.length,1);}
 });
+test('worker diferencia credencial ausente de recusada e nunca repete a leitura após 401',async t=>{
+ const modulePath=require.resolve('../api/receipt-worker.js');
+ const env={RECEIPT_WORKER_SECRET:'synthetic-worker',OPENAI_API_KEY:'   ',OPENAI_KEYZAO:'\n '};
+ const context={module:{exports:{}},require:require('node:module').createRequire(modulePath),process:{env},Buffer};
+ vm.runInNewContext(fs.readFileSync(modulePath,'utf8'),context);
+ const attempts=[];
+ t.mock.method(global,'fetch',async(_,options)=>{
+  attempts.push(options.headers.Authorization);
+  return {ok:false,status:401,json:async()=>({error:{code:'invalid_api_key',message:'private-diagnostic'}})};
+ });
+ async function invoke(){
+  const req={method:'POST',headers:{authorization:'Bearer synthetic-worker'},body:input()};
+  const res={setHeader(){},status(n){this.code=n;return this;},json(value){this.value=value;}};
+  await context.module.exports(req,res);
+  assert.equal(JSON.stringify(res.value),'{"error":"configuracao_ia"}');
+  return res.code;
+ }
+ assert.equal(await invoke(),503);
+ assert.equal(attempts.length,0);
+ env.OPENAI_KEYZAO='  synthetic-alias\n';
+ assert.equal(await invoke(),502);
+ env.OPENAI_API_KEY='  synthetic-primary\n';
+ assert.equal(await invoke(),502);
+ assert.deepEqual(attempts,['Bearer synthetic-alias','Bearer synthetic-primary']);
+});

@@ -1,12 +1,12 @@
 "use strict";
 // Every page is read from its original PDF/image. Text coordinates provide an
 // independent coverage ledger; matching two model counts alone is insufficient.
-const CURRENCIES = ["BRL","PYG","CLP","USD","EUR","GBP","USDT","USDC"];
+const PRECISION = {BRL:2,PYG:0,CLP:0,USD:2,EUR:2,GBP:2,USDT:6,USDC:6};
 const MODEL = "gpt-6.1-terra";
 const FAST_MODEL = "gpt-6-luna";
 const { accountName, sourceAccount, platformPrompt } = require('./receipt-platforms.cjs');
 const {header,tableLines,parseTable,reconcile,STATEMENT_PROMPT}=require('./statement-table.cjs');
-const {imageContext,visualReading,checkFirstRows}=require('./image-groups.cjs');
+const {imageContext,visualReading,checkFirstRows,headingDate}=require('./image-groups.cjs');
 const c6Invoice=require('./c6-invoice.cjs');
 const transactionCategories = require('../js/transaction-categories.js');
 const object = properties => ({type:"object",additionalProperties:false,properties,required:Object.keys(properties)});
@@ -64,9 +64,44 @@ ${STATEMENT_PROMPT}
 ${c6Invoice.instructions}
 ESCOPO: apenas esta página/trecho ${JSON.stringify(context)}. Outras páginas NÃO estão faltando neste envio. contagemOperacoes é contagem impressa INEQUÍVOCA do documento inteiro (se houver), incluindo recusadas/cashback conforme o documento; null se não há. Nunca use quantidade de compras como total de operações. completo só true depois de percorrer todas as linhas recebidas. Avisos devem ser específicos; não use avisos genéricos de conferir tudo.`;
 }
+function validAmount(value,currency) {
+  if(typeof currency!=='string'||!Object.hasOwn(PRECISION,currency)||!Number.isFinite(value)||value<=0)return false;
+  const digits=PRECISION[currency];
+  return Number.isSafeInteger(Math.round(value*10**digits)) && Number(value.toFixed(digits))===value;
+}
+function financialIssues(item) {
+  const issues=[];
+  if(!validAmount(item.valor,item.moeda)||!['receita','despesa'].includes(item.tipo))
+    issues.push('Confira o valor, as casas decimais, a moeda debitada e o tipo antes de incluir.');
+  const reward=item.cashback;
+  if(reward?.valor!=null && reward.valor!==0 && !validAmount(reward.valor,reward.moeda))
+    issues.push('Confira o valor e a moeda do cashback.');
+  if(item.parcela!=null && item.parcela!==''){
+    const part=typeof item.parcela==='string' && /^(\d{1,2})\/(\d{1,2})$/.exec(item.parcela.trim());
+    if(!part||+part[1]<1||+part[2]<2||+part[1]>+part[2])issues.push('Confira o número e o total de parcelas.');
+  }
+  return issues;
+}
+// Ignore only whole informational phrases from the reading contract. A mixed
+// warning may still describe an uncertain debit, date or missing operation.
+function advisory(message) {
+  const s=message.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim().replace(/\s+/g,' ').replace(/\.$/,'');
+  return !s || transactionCategories.isCategoryOnlyWarning(message) ||
+    ['cartao nao identificado','instituicao nao identificada','cashback separado',
+     'cashback informativo','conversao local ignorada'].includes(s);
+}
+function printedDate(value) {
+  if(typeof value!=='string')return value;
+  const s=value.trim();
+  // No relative dates, ambiguous day/month pairs, ranges or inferred year.
+  if(/^(?:1[3-9]|2\d|3[01])([.\/-])\d{1,2}\1\d{4}$/.test(s) ||
+     /^\d{1,2}\s+(?:de\s+)?\p{L}{3,12}\.?,?\s+(?:(?:de|del)\s+)?\d{4}$/iu.test(s))
+    return headingDate(s)||value;
+  return value;
+}
 function normalize(raw,ledger,first=null,cards,categories) {
   if(!raw||!Array.isArray(raw.itens)||!Array.isArray(raw.excluidos)||raw.itens.length>500||raw.excluidos.length>500)throw Error('invalid_result');
-  const warnings=Array.isArray(raw.avisos)?raw.avisos.filter(x=>typeof x==='string'&&!transactionCategories.isCategoryOnlyWarning(x)).slice(0,30):[];
+  const warnings=Array.isArray(raw.avisos)?raw.avisos.filter(x=>typeof x==='string'&&!advisory(x)).slice(0,30):[];
   const covered=new Set(),used=new Map(),max=ledger.lines.length;
   for(const r of [...raw.itens,...raw.excluidos]) {
     if(!Array.isArray(r.linhas))throw Error('missing_evidence');
@@ -82,21 +117,27 @@ function normalize(raw,ledger,first=null,cards,categories) {
     // winning over the billed amount. Never calculate an exchange rate here.
     const charge=r.cobranca;
     if(charge&&['debito_explicito','usd_abaixo_local','unica_moeda'].includes(charge.origem)&&
-       typeof charge.valor==='number'&&Number.isFinite(charge.valor)&&charge.valor>0&&CURRENCIES.includes(charge.moeda)&&
+       validAmount(charge.valor,charge.moeda)&&
        (charge.origem!=='usd_abaixo_local'||charge.moeda==='USD')){
       r.valor=charge.valor;r.moeda=charge.moeda;
       if(charge.origem==='usd_abaixo_local'&&r.cashback?.valor>0&&!r.cashback.moeda)r.cashback={...r.cashback,moeda:'USD'};
-    }
-    if(charge?.origem==='incerta'){r.valor=null;r.moeda='';}
+    }else if(charge){r.valor=null;r.moeda='';}
     const reported=Array.isArray(r.incertezas)?r.incertezas.filter(x=>typeof x==='string'):[];
     if(Array.isArray(categories)){
       const suggested=reported.some(transactionCategories.isCategoryOnlyWarning)?'':r.categoria;
       r.categoria=transactionCategories.classify(r,{categories,suggested});
     }
-    const issues=reported.filter(x=>!transactionCategories.isCategoryOnlyWarning(x));
-    const valid=typeof r.valor==='number'&&Number.isFinite(r.valor)&&r.valor>0&&CURRENCIES.includes(r.moeda)&&['receita','despesa'].includes(r.tipo);
-    if(!valid)issues.push('Informe valor, moeda debitada e tipo antes de incluir.');
-    return {...r, pagina:1,fixa:false,revisar:issues,sourceLine:i+1,sourceLines:r.linhas,invalid:!valid};
+    const issues=reported.filter(x=>!advisory(x));
+    if(!r.grupoSemData)r.data=printedDate(r.data);
+    // Match the installment spellings already supported by the PDF planner.
+    if(typeof r.parcela==='string')r.parcela=r.parcela.trim().replace(
+      /^(?:(?:parcela|cuota|parc\.?)\s*)?(\d{1,2})\s*(?:\/|de|of)\s*(\d{1,2})$/i,'$1/$2');
+    const financial=financialIssues(r);
+    // Keep the row for manual correction. An invalid value must not appear
+    // rounded in the editable form or survive as uneditable cashback metadata.
+    if(!validAmount(r.valor,r.moeda))r.valor=null;
+    if(r.cashback?.valor!=null&&!validAmount(r.cashback.valor,r.cashback.moeda))r.cashback={valor:null,moeda:''};
+    return {...r, pagina:1,fixa:false,revisar:[...issues,...financial],sourceLine:i+1,sourceLines:r.linhas,invalid:financial.length>0};
   });
   // Cashback is not an earning, regardless of provider categorization.
   const accidentalCash=itens.filter(i=>i.tipo==='receita'&&/cashback|recompensa.*resgat/i.test(i.descricao));
@@ -116,6 +157,17 @@ function canFinishQuick(result) {
     result.itens.every(r=>/^\d{4}-\d{2}-\d{2}$/.test(r.data)&&!Number.isNaN(Date.parse(r.data))&&new Date(r.data).toISOString().slice(0,10)===r.data&&r.descricao?.trim()) &&
     result.excluded.every(r=>r.motivo!=='outro') &&
     (!result.expectedCount||result.expectedCount===result.itens.length+result.excluded.filter(r=>r.operacao!==false&&r.motivo!=='resumo').length);
+}
+function reviewFocus(first) {
+  if(!first)return '';
+  // Generate indices here. No provider warnings or arbitrary draft strings
+  // belong in the instructions. The original draft remains untrusted input.
+  const pending=first.itens.flatMap((item,i)=>item?.invalid||item?.revisar?.length||!item?.data||
+    !validAmount(item.valor,item.moeda)?[i+1]:[]).slice(0,60);
+  if(!pending.length&&!first.partial&&!first.avisos?.length)return '';
+  return '\nConfira novamente a página inteira, inclusive as operações ausentes do rascunho.'+
+    (pending.length?' Itens pendentes do rascunho, em ordem a partir de 1: '+pending.join(', ')+'.':'')+
+    ' Resolva as dúvidas com evidência explícita do original. Não preencha lacunas por suposição. Se a dúvida persistir, mantenha a operação com os campos incertos sinalizados.';
 }
 async function readPage({image,categories,cards,context,first,mode,sourceHeader,previousHeading=null,timeoutMs=150000},key) {
   context=imageContext(image,context);
@@ -137,12 +189,21 @@ async function readPage({image,categories,cards,context,first,mode,sourceHeader,
     return {...invoiceResult(first||{itens:[]}),provider:'pdf',model:'c6-table'};
   }
   const statement=parseTable(ledger,reference);
+  const statementCheck=statement?.complete?{source:'ueno_importe',currency:'PYG',rows:statement.rows.length,balanceChecks:statement.balanceChecks}:null;
+  if(!invoice && first && statementCheck){
+    // Rebuild every operation from the original table and its balance checks.
+    // As for C6, the draft can only suggest a permitted category.
+    const raw=reconcile({itens:first.itens.filter(Boolean)},statement,categories);
+    const result=normalize(raw,ledger,first,cards,categories);
+    return {...result,statementCheck,provider:'pdf',model:'ueno-table',readingMode:'full',reviewMode:'compared'};
+  }
   const media=image.media_type==='application/pdf'?{type:'input_file',filename:'pagina.pdf',file_data:`data:application/pdf;base64,${image.data}`}:{type:'input_image',image_url:`data:${image.media_type};base64,${image.data}`,detail:'high'};
   const userText=`Contexto do cabeçalho da primeira página do MESMO documento: ${JSON.stringify(reference?header(reference):header(ledger))}.\nTexto original numerado, extraído sem IA (pode conter erros de fonte/OCR; a imagem original prevalece):\n${ledger.text||'(imagem sem camada textual)'}\nLinhas monetárias para conferir: ${ledger.moneyLines.join(', ')}.\n${first?'Rascunho da etapa 1, para comparação, sem autoridade: '+JSON.stringify({itens:first.itens,excluded:first.excluded}):'Leia todas as operações.'}`;
   const isImage=!ledger.pdf;
   const visualPrompt=isImage?`\nIMAGEM: antes de transcrever, percorra a lista de cima a baixo, conte os movimentos visíveis (incluindo excluídos que são operações, sem saldos/resumos) e confira o último valor junto à borda inferior. Em leituraVisual registre esta contagem visual separada da contagem impressa; ultimaDescricao deve repetir a descrição da última operação visível. Transcreva em cabecalhos TODOS os títulos de data de grupos da lista em ordem, mesmo quando só dizem “Hoy” ou são incompletos. Para cada título indique y do centro do título, e para cada operação posicaoValor do centro da linha do valor. Escala vertical de 0 no alto a 1000 no pé da imagem. Use null se impossível localizar. origemData=linha só para data impressa na própria operação; grupo se segue um cabeçalho; ausente se não há evidência. Transcreva uma operação cortada com valor legível mesmo no final do recorte. Inclua também as linhas da sobreposição (o servidor separa os recortes). Na segunda leitura reconte independentemente e compare as descrições, tipos, valores e grupos do primeiro ao último. Em correcoes, explique cada linha do rascunho cuja descrição, data, direção, moeda ou valor foi corrigido ou que foi retirada, com sua descrição anterior, a descrição final e evidência no original. Use [] na primeira leitura ou se nada mudou. `:'';
   const prior=isImage && previousHeading ? '\nCabeçalho anterior do MESMO print (contexto, não nova operação): '+JSON.stringify(previousHeading) : '';
-  const r=await fetch('https://api.openai.com/v1/responses',{method:'POST',headers:{Authorization:'Bearer '+key,'content-type':'application/json'},signal:AbortSignal.timeout(timeoutMs),redirect:'error',body:JSON.stringify({model,store:false,reasoning:{effort:quick?'low':'medium'},max_output_tokens:quick?12000:24000,instructions:prompt(categories,cards,context,!!first)+visualPrompt,input:[{role:'user',content:[media,{type:'input_text',text:userText+prior}]}],text:{format:{type:'json_schema',name:'pagina_conferida',strict:true,schema:isImage?imageSchema:schema}}})});
+  const instructions=prompt(categories,cards,context,!!first)+visualPrompt+reviewFocus(first);
+  const r=await fetch('https://api.openai.com/v1/responses',{method:'POST',headers:{Authorization:'Bearer '+key,'content-type':'application/json'},signal:AbortSignal.timeout(timeoutMs),redirect:'error',body:JSON.stringify({model,store:false,reasoning:{effort:quick?'low':'medium'},max_output_tokens:quick?12000:24000,instructions,input:[{role:'user',content:[media,{type:'input_text',text:userText+prior}]}],text:{format:{type:'json_schema',name:'pagina_conferida',strict:true,schema:isImage?imageSchema:schema}}})});
   if(!r.ok){const e=await r.json().catch(()=>({}));throw Error(e.error?.code==='insufficient_quota'?'saldo_ia':r.status===401?'configuracao_ia':'leitura_indisponivel');}
   const response=await r.json();
   if(response.status!=='completed')throw Error('resposta_incompleta');
@@ -162,6 +223,6 @@ async function readPage({image,categories,cards,context,first,mode,sourceHeader,
     }
   }
   if(statement&&!statement.complete){result.verified=false;result.avisos.push('A conferência da coluna Importe com os saldos não fechou. Confira as linhas desta página.');}
-  return {...result,...(statement?.complete?{statementCheck:{source:'ueno_importe',currency:'PYG',rows:statement.rows.length,balanceChecks:statement.balanceChecks}}:{}),model,readingMode:quick?'quick':'full',reviewMode:quick&&canFinishQuick(result)?'automatic':first?'compared':'pending'};
+  return {...result,...(statementCheck?{statementCheck}:{}),model,readingMode:quick?'quick':'full',reviewMode:quick&&canFinishQuick(result)?'automatic':first?'compared':'pending'};
 }
-module.exports={readPage,sourceLedger,normalize,prompt,schema,MODEL,FAST_MODEL,canFinishQuick};
+module.exports={readPage,sourceLedger,normalize,prompt,schema,MODEL,FAST_MODEL,canFinishQuick,financialIssues};

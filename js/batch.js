@@ -8,6 +8,7 @@ const Batch = (() => {
   const PROXY_PATH = "/api/receipt";
   let documentTasks = [];
   let backgroundJobId = null;
+  let optionalPhotoCorrection = false;
   let documentExclusions = [];
   let documentFailure = false;
   let serverStatementError = "", statementError = "";
@@ -81,6 +82,7 @@ const Batch = (() => {
     $("#batch-preview").inert = false;
     opts = opts || {};
     backgroundJobId = null;
+    optionalPhotoCorrection = false;
     $("#btn-batch-delete").classList.add("hidden");
     $("#btn-batch-delete").disabled = false;
     presetCat = opts.category || null;
@@ -128,6 +130,7 @@ const Batch = (() => {
 
   function restoreBackgroundJob(payload) {
     backgroundJobId=payload.job.id;
+    optionalPhotoCorrection=payload.job.status==='ready'&&Array.isArray(payload.job.photo_notice?.pending);
     serverStatementError=typeof payload.statementError==="string"?payload.statementError:"";
     $("#btn-batch-delete").classList.remove("hidden");
     rows=Array.isArray(payload.job.extra_rows)?payload.job.extra_rows:[];
@@ -137,7 +140,12 @@ const Batch = (() => {
     reviewWarnings=documentTasks.flatMap(t=>t.result?.avisos||[]);
     documentFailure=payload.job.status!=='ready'||documentTasks.some(t=>!t.result);
     rebuildDocumentPreview();flagDuplicates();renderPreview();
-    if(!statementError)setStatus('Leitura concluída. Toque em Incluir para salvar os lançamentos selecionados.','ok');
+    if(statementError)return;
+    if(optionalPhotoCorrection){
+      $("#batch-details").open=true;
+      setStatus(rows.length?'Estes itens ficaram fora da inclusão automática. Você pode fechar sem alterar a pasta.':
+        'Não há dados suficientes para editar. Se quiser, adicione o lançamento manualmente.','warn');
+    }else setStatus('Leitura concluída. Toque em Incluir para salvar os lançamentos selecionados.','ok');
   }
 
   function close() {
@@ -169,7 +177,7 @@ const Batch = (() => {
     const version = generation;
     const arr = Array.from(files || []);
     if (arr.length > MAX_FILES) { setStatus(`Selecione até ${MAX_FILES} arquivos por lote. Nenhum arquivo foi lido.`, "err"); return; }
-    // Fotos e PDFs vão juntos para a IA; Excel é lido localmente
+    // A seleção aceita fotos e PDFs juntos. A fila os separa por tipo.
     const aiFiles = arr.filter((f) =>
       /^image\//.test(f.type) || /\.(png|jpe?g|webp|gif)$/i.test(f.name) ||
       f.type === "application/pdf" || /\.pdf$/i.test(f.name));
@@ -255,6 +263,10 @@ const Batch = (() => {
         $("#batch-verification-title").textContent = "Cronograma de parcelas";
         $("#batch-verification-note").textContent = "A primeira parcela começa no mês da compra. Nos detalhes, alterar a data da primeira parcela ou o valor da compra recalcula a série.";
       }
+    }
+    if (optionalPhotoCorrection) {
+      $("#batch-verification-title").textContent = "Correção opcional";
+      $("#batch-verification-note").textContent = "Ajuste os dados e marque apenas os itens que quiser incluir. Deixe desmarcado o que já estiver na pasta.";
     }
     if (statementError) {
       $("#batch-verification-title").textContent = "Fatura pendente de conferência";
@@ -647,7 +659,7 @@ const Batch = (() => {
       return '<small>' + escapeHtml(m.origin + ': ' + m.reason + '. ' + t.date + ' · ' + t.desc + ' · ' + fmtMoney(t.amount, t.currency) + ' · ' + (t.account || 'sem conta') + (t.referenceId ? ' · ref. ' + t.referenceId : '')) + '</small>';
     }).join("");
     return '<div class="batch-match">' + comparisons + (r.matches.length > 3 ? '<small>Mais ' + (r.matches.length - 3) + ' comparação(ões).</small>' : '') +
-      (r.duplicateExcluded && !r.on ? '<strong>Já registrado. Este item ficou fora da seleção.</strong>' : '<small>Selecionado para inclusão.</small>') + '</div>';
+      (r.on ? '<small>Selecionado para inclusão.</small>' : r.duplicateExcluded ? '<strong>Já registrado. Este item ficou fora da seleção.</strong>' : '<small>Fora da seleção.</small>') + '</div>';
   }
 
   // Mensagem de sucesso do acúmulo (menciona o total quando já havia itens)
@@ -715,7 +727,13 @@ const Batch = (() => {
         r.documentTask=true;
         r.quickRead=t.result?.reviewMode==='automatic';
         r.auditReasons=t.result ? (r.review.length?r.review:['Comparado com a página original.']) : ['Aguardando comparação com o original.'];
-        if(t.result && !r.review.length && !data.partial && !data.avisos?.length)r.verifiedSnapshot=reviewSnapshot(r);
+        if(optionalPhotoCorrection){
+          // O servidor reteve só as exceções. Uma possível repetição nunca
+          // deve aparecer como validada ou previamente selecionada.
+          r.on=false;r.selectionTouched=true;
+          delete r.verifiedSnapshot;
+          if(!r.review.length)r.auditReasons=['Item não incluído automaticamente.'];
+        }else if(t.result && !r.review.length && !data.partial && !data.avisos?.length)r.verifiedSnapshot=reviewSnapshot(r);
       });
       if(t.result)documentExclusions.push(...(data.excluded||[]).map(x=>({...x,label:t.label})));
     }
@@ -831,18 +849,27 @@ const Batch = (() => {
       const quick=prepared.length<=3&&prepared.every(t=>t.part.mediaType!=='application/pdf');
       prepared.forEach(t=>{t.quick=quick;});
       if(typeof ReceiptJobs!=='undefined'){
+        const images=prepared.filter(t=>t.part.mediaType.startsWith('image/'));
+        const documents=prepared.filter(t=>!images.includes(t));
+        let imagesSent=false;
         try{
           setStatus('Preparando envio privado. Mantenha o app aberto até terminar o envio…');
-          const images=prepared.filter(t=>t.part.mediaType.startsWith('image/'));
-          const documents=prepared.filter(t=>!images.includes(t));
           const progress=msg=>{if(contextValid(version))setStatus(msg);};
-          if(images.length) await ReceiptJobs.submit(images,[],progress,{photoAuto:true,category:presetCat});
+          if(images.length){
+            await ReceiptJobs.submit(images,[],progress,{photoAuto:true,category:presetCat});
+            imagesSent=true;
+          }
           if(!contextValid(version))return;
           if(documents.length) await ReceiptJobs.submit(documents,rows.map(r=>({...r,documentTask:false})),progress);
           if(!contextValid(version))return;
           if(images.length && !documents.length && rows.length){setStatus('Fotos enviadas para inclusão automática. A planilha continua disponível abaixo.','ok');return;}
           close();toast('Enviado! Pode apagar a tela. Acompanhe o resultado no sino de notificações.');
-        }catch(e){if(contextValid(version))setStatus(ReceiptJobs.uploadMessage(e),'err');}
+        }catch(e){
+          if(!contextValid(version))return;
+          const partial=imagesSent?'As fotos já foram enviadas. Não as reenvie. O envio dos PDFs não foi confirmado. ':
+            images.length&&documents.length?'Os PDFs ainda não foram enviados. ':'';
+          setStatus(partial+ReceiptJobs.uploadMessage(e),'err');
+        }
         return;
       }
       documentTasks.push(...prepared);coverage.push(...prepared.map(t=>t.progress));

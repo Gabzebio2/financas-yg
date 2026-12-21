@@ -44,6 +44,7 @@ const Cloud = (() => {
   let repairing = false, lastRepairCount = 0, repairRequest = null;
   let passkeysEnabled = null, signupsAllowed = null, authOptionsLoading = false, authOptionsError = "";
   let authOperation = null, authSettingsRequest = null, authCooldownTimer = null, linkCooldownUntil = 0;
+  let authSettingsRetryAt = 0;
   let pendingCodeEmail = "", recoveryOwner = "";
   let signingOut = null;
   const authCallbackParameters = String(location.hash || "") + "&" + String(location.search || "");
@@ -552,22 +553,29 @@ const Cloud = (() => {
     return response;
   }
 
-  async function loadAuthOptions(c, cfg) {
+  async function loadAuthOptions(c, cfg, retry = false) {
     authSettingsRequest?.abort();
     const controller = new AbortController(); authSettingsRequest = controller;
     passkeysEnabled = null; signupsAllowed = null; authOptionsLoading = true; authOptionsError = ""; publishAuthOptions();
-    let timer;
+    let timer, retryDelay = retry ? 10000 : 0;
     try {
       if (typeof fetch !== "function") throw new Error("Consulta indisponível.");
       timer = setTimeout(() => controller.abort(), 10000);
-      const response = await fetch(cfg.url + "/auth/v1/settings", { headers: { apikey: cfg.anonKey }, signal: controller.signal });
-      if (!response.ok) throw new Error("Consulta indisponível.");
+      const response = await fetch(cfg.url + "/auth/v1/settings", { headers: { apikey: cfg.anonKey }, signal: controller.signal, cache: "no-store", redirect: "error" });
+      if (!response.ok) {
+        if (response.status === 429) retryDelay = 60000;
+        else if (response.status >= 400 && response.status < 500 && response.status !== 408) retryDelay = Infinity;
+        throw new Error("Consulta indisponível.");
+      }
       const settings = await response.json();
       if (c !== client || authSettingsRequest !== controller || !matchesClientCfg()) return;
       passkeysEnabled = settings?.passkeys_enabled === true;
       signupsAllowed = typeof settings?.disable_signup === "boolean" ? !settings.disable_signup : null;
     } catch {
-      if (c === client && authSettingsRequest === controller && matchesClientCfg()) authOptionsError = "Não foi possível verificar a disponibilidade das chaves de acesso. O login por senha e e-mail continua disponível.";
+      if (c === client && authSettingsRequest === controller && matchesClientCfg()) {
+        authSettingsRetryAt = Date.now() + retryDelay;
+        authOptionsError = "Não foi possível verificar as opções de acesso. O login por senha e e-mail continua disponível.";
+      }
     } finally {
       clearTimeout(timer);
       if (c === client && authSettingsRequest === controller) { authSettingsRequest = null; authOptionsLoading = false; publishAuthOptions(); }
@@ -1292,10 +1300,23 @@ const Cloud = (() => {
       try {
         assertCurrent(c, version, owner);
         requireDurableQueue();
-        const queue = loadQueue(owner);
-        const beforePull = {base:{...queue.base}, dirty:{...queue.dirty}};
-        let rowsById = await readRemoteRows(c, version, owner, options.poll);
-        await rescan(owner, c, version, rowsById);
+        let beforePull, rowsById;
+        for (let attempt = 0; ; attempt++) {
+          const queue = loadQueue(owner);
+          beforePull = {base:{...queue.base}, dirty:{...queue.dirty}};
+          rowsById = await readRemoteRows(c, version, owner, !attempt && options.poll);
+          await rescan(owner, c, version, rowsById);
+          // Outra aba pode ter confirmado uma edição ou exclusão depois do
+          // SELECT. Não trate a resposta antiga como uma nova alteração remota.
+          const currentBase = loadQueue(owner).base;
+          const ids = new Set([...Object.keys(beforePull.base), ...Object.keys(currentBase)]);
+          const changed = [...ids].some(id => {
+            const previous = beforePull.base[id], latest = currentBase[id];
+            return previous?.version !== latest?.version || previous?.digest !== latest?.digest || previous?.listed !== latest?.listed;
+          });
+          if (!changed) break;
+          if (attempt) throw new Error("Outra aba atualizou as pastas durante a leitura. Sincronize novamente.");
+        }
         let repairedIds = null;
         // Classifique antes de aplicar qualquer retorno: uma pasta antiga inválida
         // não bloqueia as demais, mas seu ID permanece protegido contra escrita.
@@ -1645,7 +1666,11 @@ const Cloud = (() => {
     if (activeOwner && isAuto() && (getSyncState().pendingCount || lastError)) scheduleSync(0);
   }
   function refreshVisible() {
-    if (activeOwner && isAuto() && !isOffline() && document.visibilityState !== "hidden" && !syncing) scheduleSync(0);
+    if (isOffline() || document.visibilityState === "hidden") return;
+    if (client && authOptionsError && !authSettingsRequest && !signingOut && matchesClientCfg() && Date.now() >= authSettingsRetryAt) {
+      void loadAuthOptions(client, { ...clientCfg }, true);
+    }
+    if (activeOwner && isAuto() && !syncing) scheduleSync(0);
   }
   if (typeof window !== "undefined" && window.addEventListener) {
     window.addEventListener("online", refreshVisible);
@@ -1678,7 +1703,11 @@ const Cloud = (() => {
       } else if (activeOwner && event.key?.startsWith(repairBackupPrefix(activeOwner))) {
         publishState();
       } else if (event.key?.startsWith("fyg:ds:") && activeOwner) {
-        if (ownsFolder(event.key.slice("fyg:ds:".length))) renderFolders();
+        const id = event.key.slice("fyg:ds:".length);
+        if (ownsFolder(id)) {
+          renderFolders();
+          if (typeof Dashboard !== "undefined" && Dashboard.getImportTargetId?.() === id) Dashboard.refreshFromStore?.();
+        }
         resumePending();
       }
     });

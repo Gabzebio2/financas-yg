@@ -284,9 +284,11 @@ test("mensagem válida produz rascunho revisável; nunca cria transação sem de
   const [ack, preview] = byPath(e, "/messages");
   assert.equal(ack.json.to, SENDER.slice(1));
   assert.match(ack.json.text.body, /Recebi!.*confirmar/);
+  assert.match(ack.json.text.body, /pasta vinculada/);
   assert(e.calls.indexOf(ack) > e.calls.indexOf(byPath(e, "/rpc/wa_ingest")[0]));
   assert(e.calls.indexOf(ack) < e.calls.indexOf(byPath(e, "generativelanguage")[0]));
   const notice = preview.json;
+  assert.match(notice.interactive.body.text, /pasta vinculada/);
   assert.equal(notice.recipient_type, "individual"); assert.equal(notice.to, SENDER.slice(1));
   assert.equal(notice.interactive.action.buttons[0].reply.id, `confirm:${DRAFT}:2`);
   assert.equal(notice.interactive.action.buttons[1].reply.id, `reject:${DRAFT}:2`);
@@ -450,6 +452,7 @@ test("resposta interativa vincula decisão ao remetente/canal da mensagem assina
     const e = harness({ fetch: c => c.url.includes("/rpc/wa_decide") ? response({ draftId: DRAFT, status: action === "confirm" ? "confirmed" : "rejected" }) : response({}) });
     assert.equal((await e.request("whatsapp", { payload: payload([message({ type: "interactive", interactive: { button_reply: { id: `${action}:${DRAFT}:2` } } })]) })).status, 200);
     assert.deepEqual(byPath(e, "/rpc/wa_decide")[0].json, { p_draft_id: DRAFT, p_revision: 2, p_action: action, p_phone_number_id: PHONE, p_sender_e164: SENDER });
+    if (action === "confirm") assert.match(byPath(e, "/messages")[0].json.text.body, /salvo na pasta vinculada/);
     assert.equal(byPath(e, "generativelanguage").length, 0);
   }
 });
@@ -494,6 +497,31 @@ test("config expõe apenas campos revisáveis/máscaras e bloqueia ações enqua
   assert.equal(result.body.pending[0].revision, "2"); assert.equal(result.body.pending[0].folderName, "Pasta sintética");
   const body = JSON.stringify(result.body); for (const forbidden of [SENDER, "hidden-channel-secret", "secret-lease", "hidden-message-raw", ...Object.values(e.env)]) assert(!body.includes(forbidden), forbidden);
   for (const read of e.calls.filter(c => c.url.includes("/rest/v1/"))) assert.equal(read.headers.Authorization, "Bearer synthetic-owner-session");
+});
+
+test("painel mostra somente rascunhos do número e da pasta vinculados, mesmo após troca de pasta", async () => {
+  for(const folderId of ["folder123", "folder-old"]) {
+    const e = harness({ fetch: c => {
+      if(c.url.endsWith("/auth/v1/user")) return response({id:OWNER});
+      if(c.url.includes("/whatsapp_channels?")) return response([{phone_number_id:PHONE,folder_id:"folder123",enabled:true,allowed_senders:[SENDER]}]);
+      if(c.url.includes("/pastas?")) return response([{id:folderId,name:"Pasta sintética"}]);
+      if(c.url.includes("/whatsapp_inbox?")) return response([
+        inbox({draft_id:OTHER,folder_id:"folder-old",candidate:tx({desc:"Pasta anterior"})}),
+        inbox({draft_id:LEASE,phone_number_id:"999999999999999",candidate:tx({desc:"Outro canal"})}),
+        inbox()
+      ]);
+      throw Error("Unexpected simulated request");
+    }});
+    const result = await e.request("whatsapp-config");
+    assert.equal(result.status,200);
+    const linked=folderId==="folder123";
+    assert.equal(result.body.actionsReady,linked);
+    assert.deepEqual(result.body.pending.map(d=>[d.id,d.folderId,d.folderName]),linked?[[DRAFT,"folder123","Pasta sintética"]]:[]);
+    const query = new URL(byPath(e,"/whatsapp_inbox?")[0].url).searchParams;
+    assert.equal(query.get("phone_number_id"),"eq."+PHONE);
+    assert.equal(query.get("folder_id"),"eq.folder123");
+    assert.ok(query.get("select").split(",").includes("phone_number_id"));
+  }
 });
 
 test("POST rejeita payload transacional, revisão inválida e origem externa antes da decisão", async () => {

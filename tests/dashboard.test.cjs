@@ -363,6 +363,17 @@ test('datas impossíveis e parcelas fracionárias não são salvas', () => {
   get('#tx-date').value = '2027-02-28'; get('#tx-parcelado').checked = true; get('#tx-nparc').value = '2.5';
   api.saveTxModal(); assert.equal(api.getDataset().transactions.length,0);
 });
+test('parcelas que ultrapassam o calendário não gravam uma pasta ilegível',()=>{
+  const ds=dataset();ds.transactions=[tx('prev001')];saveBase(ds);
+  const before=storage.get('fyg:ds:'+ds.id);
+  api.openTxModal(null);get('#tx-date').value='9999-12-01';get('#tx-amount').value='20,00';
+  get('#tx-parcelado').checked=true;get('#tx-nparc').value='2';api.saveTxModal();
+  assert.equal(storage.get('fyg:ds:'+ds.id),before);assert.equal(api.undoStack.length,0);
+  assert.equal(vm.runInContext("Store.loadDataset('audit001').transactions.length",ctx),1);
+  assert(!get('#modal-tx').classList.contains('hidden'));
+  get('#btn-tx-cancel').listeners.get('click')();
+});
+
 test('converter uma despesa usa o original e repete só os 11 meses seguintes',()=>{
   const ds=dataset();ds.transactions=[tx('original',{date:'2027-01-31',currency:'USD',referenceId:'ref1',cashback:{amount:.25,currency:'USD'}})];
   saveBase(ds);api.openTxModal('original');
@@ -563,6 +574,54 @@ test('adiantar N parcelas move datas, conserva valor total e não cria lançamen
 });
 test('adiantar todas não reaplica adiantadas e valor inválido não grava',()=>{
  const ds=dataset();ds.transactions=series();saveBase(ds);api.openAdvance('series1');get('#advance-date').value='2026-08-20';get('#advance-count').value='99';api.saveAdvance();assert(!ds.transactions.some(t=>t.advance));get('#advance-all').checked=true;api.saveAdvance();assert.equal(api.getDataset().transactions.filter(t=>t.advance).length,3);api.openAdvance('series1');api.saveAdvance();assert.equal(api.getDataset().transactions.length,4);
+});
+test('adiantamento deixa intactas as parcelas já pagas, mesmo com vencimento futuro',()=>{
+  const ds=dataset();ds.transactions=series();
+  Object.assign(ds.transactions[1],{paymentStatus:'paid',paidOn:'2026-08-01'});
+  Object.assign(ds.transactions[2],{paidOn:'2026-08-02'});
+  Object.assign(ds.transactions[3],{paymentStatus:'pending'});saveBase(ds);
+  api.openAdvance('series1');get('#advance-date').value='2026-08-20';get('#advance-all').checked=true;api.updateAdvance();
+  assert.match(get('#advance-summary').textContent,/^1 parcela.*10,00/);
+  api.saveAdvance();const rows=JSON.parse(storage.get('fyg:ds:'+ds.id)).transactions;
+  assert.deepEqual(rows.map(t=>t.paidOn),[undefined,'2026-08-01','2026-08-02','2026-08-20']);
+  assert.deepEqual(rows.map(t=>t.date),['2026-08-15','2026-09-15','2026-10-15','2026-08-20']);
+  assert.equal(rows[3].advance.scheduledDate,'2026-11-15');
+});
+test('adiantamento respeita a baixa da fatura C6, inclusive se ela chegou após a prévia',()=>{
+  for(const late of [false,true]){
+    const ds=dataset(), key='fyg:ds:'+ds.id;
+    ds.transactions=['2026-11-11','2026-12-11'].map((date,i)=>tx('cardpart'+i,{
+      date,account:'C6',c6Section:'card',groupId:'card-group',installment:(i+1)+'/2'
+    }));
+    const payments={'2026-11':{paidOn:'2026-11-03',totals:{BRL:10}}};
+    if(!late)ds.c6InvoicePayments=payments;
+    saveBase(ds);api.openAdvance('cardpart0');
+    get('#advance-date').value='2026-10-27';get('#advance-all').checked=true;api.updateAdvance();
+    assert.match(get('#advance-summary').textContent,late?/^2 parcela.*20,00/:/^1 parcela.*10,00/);
+    if(late)storage.set(key,JSON.stringify({...ds,c6InvoicePayments:payments}));
+    api.saveAdvance();
+    const stored=JSON.parse(storage.get(key));
+    assert.deepEqual(stored.c6InvoicePayments,payments);
+    assert.deepEqual(stored.transactions.map(t=>t.date),['2026-11-11',late?'2026-12-11':'2026-10-27']);
+    assert.equal(stored.transactions[0].advance,undefined);
+    if(late)assert.equal(api.undoStack.length,0);
+    const november=ctx.InstallmentSchedule.c6Invoices(stored.transactions).find(i=>i.month==='2026-11');
+    assert.equal(november.totals.BRL,10);
+  }
+});
+test('a prévia de adiantamento separa as moedas das parcelas editadas',()=>{
+  const ds=dataset();ds.transactions=series();ds.transactions[3].currency='USD';saveBase(ds);
+  api.openAdvance('series2');get('#advance-date').value='2026-09-20';get('#advance-all').checked=true;api.updateAdvance();
+  assert.match(get('#advance-summary').textContent,/^2 parcela.*10,00.*BRL.*10\.00.*USD/);
+  get('#btn-advance-cancel').listeners.get('click')();assert.equal(api.undoStack.length,0);
+});
+test('baixa em outra aba invalida adiantamento pendente sem deslocar a parcela seguinte',()=>{
+  const ds=dataset();ds.transactions=series();ds.transactions[2].paymentStatus='pending';saveBase(ds);
+  api.openAdvance('series2');get('#advance-date').value='2026-09-20';get('#advance-count').value='1';api.updateAdvance();
+  const newer=structuredClone(ds);Object.assign(newer.transactions[2],{paymentStatus:'paid',paidOn:'2026-09-18'});
+  storage.set('fyg:ds:'+ds.id,JSON.stringify(newer));api.saveAdvance();
+  assert.equal(storage.get('fyg:ds:'+ds.id),JSON.stringify(newer));assert.equal(api.undoStack.length,0);
+  assert(get('#modal-advance').classList.contains('hidden'));
 });
 test('cashback informativo sobrevive à gravação sem virar outra receita',()=>{
  saveBase(dataset());assert.equal(api.appendImported([tx('cash',{cashback:{amount:0.65,currency:'USD'}})]),1);api.refreshFromStore();const saved=api.getDataset().transactions;assert.equal(saved.length,1);assert.equal(saved[0].type,'despesa');assert.equal(saved[0].cashback.amount,0.65);assert.match(get('#tx-tbody').innerHTML,/Cashback:.*informativo/);
@@ -849,6 +908,26 @@ test('na virada, a fatura fechada e a nova zerada coexistem e a primeira compra 
   } finally {ctx.todayISO=originalToday;}
 });
 
+test('agenda e extrato exigem nova confirmação se a conta mudou desde a exibição',()=>{
+  const ds=dataset(),board=get('#dash-bills'),table=get('#tx-tbody'),key='fyg:ds:'+ds.id;
+  ds.transactions=[tx('stale001',{paymentStatus:'pending'})];saveBase(ds);api.renderAll();
+  const version=el=>el.innerHTML.match(/data-bill-version="([^"]+)"/)[1].replaceAll('&quot;','"');
+  const oldBoard=version(board),oldTable=version(table);
+  const newer=structuredClone(ds);newer.transactions[0].amount=1000;storage.set(key,JSON.stringify(newer));
+  const agenda=v=>board.listeners.get('dblclick')({target:{closest:s=>s==='.bill-row.bill-open'?{dataset:{id:'stale001',billVersion:v}}:null}});
+  const ledger=(v,action)=>table.listeners.get('click')({target:{closest:s=>s==='tr[data-id]'?
+    {dataset:{id:'stale001',billVersion:v}}:{dataset:{billAction:action}}}});
+  agenda(oldBoard);ledger(oldTable,'pay');
+  assert.equal(storage.get(key),JSON.stringify(newer));assert.equal(api.undoStack.length,0);
+  assert.match(board.innerHTML,/1\.000,00/);
+  agenda(version(board));assert.equal(JSON.parse(storage.get(key)).transactions[0].paymentStatus,'paid');
+  api.setFilters({mode:'all'});api.renderAll();
+  const paidVersion=version(table),changed=JSON.parse(storage.get(key));
+  changed.transactions[0].currency='USD';storage.set(key,JSON.stringify(changed));ledger(paidVersion,'reopen');
+  assert.equal(storage.get(key),JSON.stringify(changed));
+  ledger(version(table),'reopen');assert.equal(JSON.parse(storage.get(key)).transactions[0].paymentStatus,'pending');
+});
+
 test('confirmações visuais simultâneas só movem os cards e nunca repetem a baixa',()=>{
   const ds=dataset();ds.transactions=[tx('firstpay',{paymentStatus:'pending'}),tx('nextpay1',{paymentStatus:'pending'})];saveBase(ds);
   const original=ctx.setTimeout, timers=[];
@@ -884,6 +963,22 @@ test('compra C6 de novembro segue para a fatura e a conta de débito permite aco
   assert.equal(card.c6Section,'card');assert.equal(card.paymentStatus,undefined);
   assert.equal(debit.paymentStatus,'pending');assert.equal(debit.account,'C6');assert.equal(debit.c6Section,'transfer');
   api.openTxModal(debit.id);assert.equal(get('#tx-account-sel').value,'C6 · Conta/débito');
+});
+test('edição em lote diferencia o cartão C6 da conta de débito e mantém outras linhas',()=>{
+  const ds=dataset();ds.transactions=[tx('c6bulk01',{account:'C6',c6Section:'transfer',date:'2026-11-01',desc:'Pix no cartão'}),
+    tx('other001',{account:'C6',c6Section:'transfer',date:'2026-11-01'})];
+  saveBase(ds);api.setFilters({month:'2026-11'});api.renderAll();
+  const update=account=>{
+    api.selectedTx.add('c6bulk01');get('#btn-bulk-edit').listeners.get('click')();
+    get('#bulk-acc-on').checked=true;get('#bulk-acc').value=account;get('#btn-bulk-edit-save').listeners.get('click')();
+    api.refreshFromStore({force:true});return api.getDataset().transactions;
+  };
+  let rows=update('C6');
+  assert.equal(rows[0].c6Section,'card');assert.equal(rows[1].c6Section,'transfer');
+  assert.deepEqual(ctx.InstallmentSchedule.c6Invoices(rows)[0].transactionIds,['c6bulk01']);
+  rows=update('C6 · Conta/débito');
+  assert.equal(rows[0].account,'C6');assert.equal(rows[0].c6Section,'transfer');assert.equal(ctx.InstallmentSchedule.c6Invoices(rows).length,0);
+  rows=update('Itaú');assert.equal(rows[0].account,'Itaú');assert.equal(rows[0].c6Section,undefined);
 });
 test('nova conta em aberto e suas repetições sobrevivem à sincronização e ao backup',()=>{
   saveBase(dataset());api.openTxModal(null,{pending:true});assert.equal(get('#tx-paid').checked,false);

@@ -10,14 +10,21 @@ const ReceiptJobs=(()=>{
   try{seenPhotos=new Set(JSON.parse(localStorage.getItem(photoKey())||'[]'));}catch{seenPhotos=new Set();}
   syncedJobs=new Set();retrySyncAfter=0;
  }
+ // A foto já foi processada. A API mantém "ready" só para permitir uma
+ // correção posterior das exceções, sem repetir as inclusões automáticas.
+ const photoResult=j=>j.status==='ready'&&!j.document_auto&&Array.isArray(j.photo_notice?.pending);
+ const finishedJob=j=>j.status==='committed'||photoResult(j);
+ const needsReview=j=>j.status==='ready'&&!j.document_auto&&!photoResult(j);
+ const unread=j=>finishedJob(j)&&(j.photo_notice||j.document_notice)&&!seenPhotos.has(j.id);
  function photoDetails(j){
   const notice=j.photo_notice;
-  if(!notice)return '';
-  const items=notice.items||[], pending=notice.pending||[];
+  if(!notice||j.status==='error')return '';
+  const items=Array.isArray(notice.items)?notice.items:[], pending=Array.isArray(notice.pending)?notice.pending:[];
   const list=items.map(t=>`<li>${escapeHtml(t.desc)} · ${t.type==='receita'?'Entrada':'Saída'} ${escapeHtml(fmtMoney(t.amount,t.currency))} ${escapeHtml(t.currency)}</li>`).join('');
-  const exceptions=j.status==='ready'?pending.map(x=>`<li>${escapeHtml(x.name||'Foto')} · ${escapeHtml(x.reason)}</li>`).join(''):'';
+  const exceptions=pending.map(x=>`<li>${escapeHtml(x?.name||'Foto')} · ${escapeHtml(x?.reason||'Dados insuficientes')}</li>`).join('');
+  const skipped=pending.length===1?'1 item não incluído automaticamente':pending.length+' itens não incluídos automaticamente';
   const notes=[notice.problem,notice.duplicates&&`${notice.duplicates} já registrado(s)`,notice.excluded&&`${notice.excluded} fora de receitas e despesas`,j.photo_corrected_count&&`${j.photo_corrected_count} incluído(s) após ajuste`].filter(Boolean);
-  return (list?`<ul class="receipt-item-list">${list}</ul>`:'')+(exceptions?`<details><summary>${pending.length} para conferir</summary><ul class="receipt-item-list">${exceptions}</ul></details>`:'')+(notes.length?`<small>${escapeHtml(notes.join(' · '))}.</small>`:'');
+  return (list?`<ul class="receipt-item-list">${list}</ul>`:'')+(exceptions?`<details><summary>${skipped} · Ver motivos</summary><ul class="receipt-item-list">${exceptions}</ul></details>`:'')+(notes.length?`<small>${escapeHtml(notes.join(' · '))}</small>`:'');
  }
  function documentDetails(n){
   if(!n)return '';
@@ -47,10 +54,22 @@ const ReceiptJobs=(()=>{
  const discardText='Excluir os arquivos deste envio e o resultado da leitura? Você poderá enviar o mesmo documento novamente. Lançamentos já incluídos na pasta serão mantidos.';
  const owner=()=>typeof Cloud!=='undefined'?Cloud.getSyncState().owner:null;
  const folder=()=>typeof Dashboard!=='undefined'?Dashboard.getImportTargetId():null;
- const messages={login_required:'Entre na sua conta para enviar e recuperar documentos.',folder_not_linked:'Sincronize esta pasta com sua conta antes de enviar documentos.',active_job_limit:'Há muitos documentos guardados. Conclua ou descarte os envios anteriores.',job_not_found:'Este documento expirou ou pertence a outra conta.',job_not_ready:'A leitura ainda não terminou. Aguarde o resultado.',retry_unavailable:'Não foi possível retomar. Envie o documento novamente.',upload_incomplete:'O envio não terminou. Mantenha o app aberto durante o envio.',job_too_large:'O lote ultrapassa 100 MB após a preparação. Divida os arquivos.',invalid_transaction:'Confira os campos destacados antes de incluir.',saldo_ia:'A leitura aguarda créditos no serviço de IA.'};
+ const messages={login_required:'Entre na sua conta para enviar e recuperar documentos.',folder_not_linked:'Sincronize esta pasta com sua conta antes de enviar documentos.',active_job_limit:'Há muitos documentos guardados. Conclua ou descarte os envios anteriores.',job_not_found:'Este documento expirou ou pertence a outra conta.',job_not_ready:'A leitura ainda não terminou. Aguarde o resultado.',retry_unavailable:'Não foi possível retomar. Envie o documento novamente.',upload_incomplete:'O envio não terminou. Mantenha o app aberto durante o envio.',job_too_large:'O lote ultrapassa 100 MB após a preparação. Divida os arquivos.',invalid_transaction:'Confira os campos destacados antes de incluir.'};
+ const readingErrors={
+  chave_ia_recusada:'O serviço de IA recusou a chave de acesso do servidor.',
+  configuracao_ia:'A chave de acesso da IA não está configurada no servidor.',
+  saldo_ia:'O serviço de IA está sem créditos para a leitura.',
+  resposta_incompleta:'O serviço de IA devolveu uma leitura incompleta.',
+  tempo_ia:'O tempo de leitura foi excedido.',
+  page_too_dense:'A página ultrapassa o tamanho permitido para leitura.',
+  arquivo_indisponivel:'O arquivo não está disponível para leitura.',
+  arquivo_invalido:'O arquivo recebido não corresponde ao envio original.',
+  leitura_indisponivel:'O serviço de leitura está indisponível.',
+ };
  function message(e){
   if(e?.message==='receipt_daily_limit')return Receipt.dailyLimitMessage(e.retryAfter);
   if(e?.message==='rate_limit')return 'Muitas leituras em sequência. Aguarde e tente novamente.';
+  if(Object.hasOwn(readingErrors,e?.message))return readingErrors[e.message];
   return messages[e?.message]||'Não foi possível conectar agora. Seus documentos já enviados continuam guardados; tente novamente.';
  }
  function uploadMessage(e){return message(e)+(e?.receiptJobCreated?' Confira o andamento no sino de notificações antes de reenviar.':' O arquivo não foi enviado para leitura.');}
@@ -131,18 +150,17 @@ const ReceiptJobs=(()=>{
   lastJobs=jobs;
   const panel=document.querySelector('#receipt-jobs');if(!panel)return;
   if(panel.open){
-   jobs.filter(j=>j.photo_notice||j.document_notice).forEach(j=>seenPhotos.add(j.id));
+   jobs.filter(unread).forEach(j=>seenPhotos.add(j.id));
    try{localStorage.setItem(photoKey(),JSON.stringify([...seenPhotos].slice(-60)));}catch{}
   }
-  const pending=jobs.filter(j=>j.status!=='committed'||((j.photo_notice||j.document_notice)&&!seenPhotos.has(j.id))).length;
+  const pending=jobs.filter(j=>!finishedJob(j)||unread(j)).length;
   const bell=document.querySelector('#hero-notifications'),badge=document.querySelector('#receipt-notification-count');
   if(badge){badge.textContent=pending>99?'99+':String(pending);badge.classList.toggle('hidden',!pending);}
   const label=pending?`Notificações: ${pending} atualização(ões) de documentos`:'Notificações';
   bell?.setAttribute('aria-label',label);
   const announcement=document.querySelector('#receipt-notification-announcement');
-  const ready=jobs.filter(j=>j.status==='ready'&&!j.document_auto).length;
-  const newlySaved=jobs.filter(j=>(j.photo_notice?.items?.length||j.document_notice) && !seenPhotos.has(j.id)).length;
-  const notice=newlySaved?'Leitura concluída. Veja o resultado no sino.':ready?`${ready} documento(s) disponível(is) para incluir.`:'';
+  const ready=jobs.filter(needsReview).length;
+  const notice=jobs.some(unread)?'Leitura concluída. Veja o resultado no sino.':ready?`${ready} documento(s) disponível(is) para incluir.`:'';
   if(announcement&&announcement.textContent!==notice)announcement.textContent=notice;
   const list=panel.querySelector('[data-jobs-list]');
   panel.querySelector('[data-jobs-error]').textContent='';
@@ -151,21 +169,46 @@ const ReceiptJobs=(()=>{
   const fingerprint=JSON.stringify([owner(),folder(),jobs,[...removed]]);if(fingerprint===rendered)return;rendered=fingerprint;
   const active=[],attention=[],finished=[];
   for(const job of jobs){
-   if(job.status==='error'||job.status==='uploading'||(job.status==='ready'&&!job.document_auto)||(!removed.has(job.id)&&job.document_notice?.coverageIssue))attention.push(job);
-   else if(job.status==='committed')finished.push(job);
+   if(job.status==='error'||job.status==='uploading'||needsReview(job)||(!removed.has(job.id)&&job.document_notice?.coverageIssue))attention.push(job);
+   else if(finishedJob(job))finished.push(job);
    else active.push(job);
   }
+  function jobSummary(j){
+   if(j.status==='error'){
+    if(j.document_notice?.coverageIssue&&!j.error)return 'Conciliação incompleta';
+    const reason=Object.hasOwn(readingErrors,j.error)?readingErrors[j.error]:'Não foi possível concluir a leitura.';
+    return 'Leitura interrompida. '+reason;
+   }
+   if(removed.has(j.id))return j.document_notice?.undoneAt?'Importação desfeita. Você pode enviar o documento novamente.':'Lançamentos removidos da pasta';
+   if(j.status==='uploading')return `Envio incompleto · ${j.uploaded}/${j.total_pages} páginas`;
+   if(j.document_notice?.coverageIssue)return 'Conciliação incompleta';
+   if(j.document_notice||j.photo_notice){
+    const count=j.document_notice?.included??j.photo_notice?.items?.length;
+    if(count>0)return count===1?'1 lançamento incluído automaticamente':count+' lançamentos incluídos automaticamente';
+    if(j.document_notice?.printedIds?.length)return 'Os movimentos da fatura já estão na pasta';
+    if(j.photo_corrected_count)return 'Ajustes incluídos na pasta';
+    if(j.photo_notice?.problem)return 'Inclusão automática não concluída';
+    return 'Nenhum lançamento novo';
+   }
+   if(j.status==='ready')return j.document_auto?'Incluindo na pasta…':'Pronto para conferir e incluir';
+   if(j.status==='committed')return 'Incluído na pasta';
+   return `Leitura ${j.first}/${j.total_pages} · conferência ${j.second}/${j.total_pages}`;
+  }
   function jobCard(j,group){
-   const status=removed.has(j.id)?'Lançamentos removidos da pasta':j.photo_notice ? (j.photo_notice.items?.length ? (j.photo_notice.items.length===1?'1 lançamento incluído automaticamente':j.photo_notice.items.length+' lançamentos incluídos automaticamente') : j.status==='ready'?'Foto precisa de ajuste':j.photo_corrected_count?'Ajustes incluídos na pasta':'Nenhum lançamento novo') : j.status==='ready'?'Pronto para conferir e incluir':j.status==='committed'?'Incluído na pasta':j.status==='uploading'?`Envio incompleto · ${j.uploaded}/${j.total_pages} páginas`:j.status==='error'?'Leitura interrompida — o progresso foi preservado':`Leitura ${j.first}/${j.total_pages} · conferência ${j.second}/${j.total_pages}`;
-   const summary=j.document_notice?.coverageIssue?'Conciliação incompleta':removed.has(j.id)?status:j.document_notice ? (j.document_notice.included===1?'1 lançamento incluído automaticamente':j.document_notice.included>0?`${j.document_notice.included} lançamentos incluídos automaticamente`:j.document_notice.printedIds?.length?'Os movimentos da fatura já estão na pasta':'Nenhum lançamento novo') : j.document_auto && j.status==='ready'?'Incluindo na pasta…':status;
-   const buttons=j.status==='uploading'?`<button class="btn btn-primary btn-sm" data-job="${j.id}" data-action="resume">${j.uploaded===j.total_pages?'Iniciar leitura':'Retomar envio'}</button>`:j.status==='ready'&&!j.document_auto?`<button class="btn btn-primary btn-sm" data-job="${j.id}" data-action="open">${j.photo_notice?'Ver pendência':'Conferir e incluir'}</button>`:j.status==='error'&&j.retry_count<3?`<button class="btn btn-ghost btn-sm" data-job="${j.id}" data-action="retry">Retomar leitura</button>`:'';
-   const printed=!removed.has(j.id) && j.document_notice?.printedIds?.length ? `<button class="btn btn-primary btn-sm" data-job="${j.id}" data-action="printed">Ver itens da fatura</button>`:'';
-   const view=!removed.has(j.id) && (j.document_notice ? j.document_notice.included>0 || j.document_notice.matchedIds?.length : j.photo_notice ? j.photo_notice.items?.length || j.photo_corrected_count : j.status==='committed') ? `<button class="btn ${printed?'btn-ghost':'btn-primary'} btn-sm" data-job="${j.id}" data-action="view">Ver lançamentos</button>`:'';
-   const discard=['uploading','ready','error','committed'].includes(j.status)?`<button class="btn btn-ghost btn-sm" data-job="${j.id}" data-action="discard">Excluir documento</button>`:'';
+   const summary=jobSummary(j);
+   const button=(action,label,style='btn-primary')=>`<button class="btn ${style} btn-sm" data-job="${escapeHtml(j.id)}" data-action="${action}">${label}</button>`;
+   let buttons='';
+   if(j.status==='uploading')buttons=button('resume',j.uploaded===j.total_pages?'Iniciar leitura':'Retomar envio');
+   else if(photoResult(j)&&j.photo_notice.pending.length)buttons=button('open','Corrigir itens (opcional)','btn-ghost');
+   else if(needsReview(j))buttons=button('open',j.photo_notice?'Ver leitura':'Conferir e incluir');
+   else if(j.status==='error'&&j.retry_count<3)buttons=button('retry','Retomar leitura','btn-ghost');
+   const printed=!removed.has(j.id) && j.document_notice?.printedIds?.length ? button('printed','Ver itens da fatura'):'';
+   const view=!removed.has(j.id) && (j.document_notice ? j.document_notice.included>0 || j.document_notice.matchedIds?.length : j.photo_notice ? j.photo_notice.items?.length || j.photo_corrected_count : j.status==='committed') ? button('view','Ver lançamentos',printed?'btn-ghost':'btn-primary'):'';
+   const discard=['uploading','ready','error','committed'].includes(j.status)?button('discard','Excluir documento','btn-ghost'):'';
    const created=new Date(j.created_at);
    const when=Number.isFinite(created.getTime())?'<time datetime="'+created.toISOString()+'">'+created.toLocaleString('pt-BR',{day:'2-digit',month:'short',hour:'2-digit',minute:'2-digit'})+'</time>':'';
    const stages=group==='active'?'<ol class="doc-stages"><li>Enviado</li><li aria-current="'+(j.status==='ready'?'false':'step')+'">Lendo e conferindo</li><li aria-current="'+(j.status==='ready'?'step':'false')+'">Inclusão</li></ol>':'';
-   return `<article class="receipt-job"><div><div class="doc-job-title"><strong>${escapeHtml(j.label||'Documento')}</strong>${when}</div>${stages}<p class="${j.status==='ready'?'receipt-ready':''}">${escapeHtml(j.document_notice?.undoneAt?'Importação desfeita. Você pode enviar o documento novamente.':summary)}</p>${photoDetails(j)}${removed.has(j.id)?'':documentDetails(j.document_notice)}<small>${j.status==='error'&&j.error==='saldo_ia'?'Recarregue os créditos da API e retome a leitura. ':''}Documento disponível até ${escapeHtml(new Date(j.expires_at).toLocaleDateString('pt-BR'))}.</small></div><div class="receipt-job-actions">${buttons}${printed}${view}${discard}</div></article>`;
+   return `<article class="receipt-job"><div><div class="doc-job-title"><strong>${escapeHtml(j.label||'Documento')}</strong>${when}</div>${stages}<p class="${needsReview(j)?'receipt-ready':''}">${escapeHtml(summary)}</p>${photoDetails(j)}${removed.has(j.id)?'':documentDetails(j.document_notice)}<small>Documento disponível até ${escapeHtml(new Date(j.expires_at).toLocaleDateString('pt-BR'))}.</small></div><div class="receipt-job-actions">${buttons}${printed}${view}${discard}</div></article>`;
   }
   function section(group,title,entries){
    return entries.length?'<section class="doc-group doc-'+group+'"><h3>'+title+' <span>'+entries.length+'</span></h3>'+entries.map(j=>jobCard(j,group)).join('')+'</section>':'';
@@ -222,7 +265,14 @@ const ReceiptJobs=(()=>{
    const button=e.target.closest('button[data-job]');if(!button)return;button.disabled=true;
    const action=button.dataset.action,id=button.dataset.job;
    try{
-    if(action==='open'){const before={owner:owner(),folder:folder()};await Cloud.syncNow({fresh:true});const data=await request({action:'get',id},before);if(data.job.status!=='ready'){await refresh();return;}closeNotifications();Batch.open({title:'Conferir documentos e lançamentos',hideSources:true,backgroundJob:data});}
+    if(action==='open'){
+     const before={owner:owner(),folder:folder()};
+     await Cloud.syncNow({fresh:true});
+     const data=await request({action:'get',id},before);
+     if(data.job.status!=='ready'||data.job.document_auto){await refresh();return;}
+     closeNotifications();
+     Batch.open({title:photoResult(data.job)?'Correção opcional da foto':'Conferir documentos e lançamentos',hideSources:true,backgroundJob:data});
+    }
     else if(action==='view'||action==='printed'){
      const n=lastJobs.find(j=>j.id===id)?.document_notice;
      const matchedIds=n?.matchedIds || [], printedIds=action==='printed'?(n?.printedIds || []):null;

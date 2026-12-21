@@ -1,10 +1,11 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
 const source=fs.readFileSync(path.join(__dirname,'../js/receipt-jobs.js'),'utf8');
 const settle=()=>new Promise(resolve=>setImmediate(resolve));
-function setup(initial=[]){
+function setup(initial=[],seen=new Map()){
  const nodes=new Map(),events=new Map(),requests=[],opened=[],confirmations=[];let user='owner',folder='folder',jobs=initial,listFailure=false,discardFailure=false;
  function node(id){if(!nodes.has(id)){const listeners=new Map(),classes=new Set();let html='';nodes.set(id,{open:false,textContent:'',writes:0,attributes:{},classList:{toggle(c,b){b?classes.add(c):classes.delete(c);},contains:c=>classes.has(c)},get innerHTML(){return html;},set innerHTML(s){html=s;this.writes++;},setAttribute(k,v){this.attributes[k]=v;},querySelector:s=>node(s),addEventListener(n,f){listeners.set(n,[...(listeners.get(n)||[]),f]);},async fire(n,e={}){for(const f of listeners.get(n)||[])await f({target:this,currentTarget:this,...e});},showModal(){this.open=true;},close(){this.open=false;}});}return nodes.get(id);}
  const ctx=vm.createContext({console,AbortSignal,fmtMoney:(v,c)=>v+' '+c,crypto:require('node:crypto').webcrypto,window:{addEventListener(){}},document:{visibilityState:'visible',querySelector:node,addEventListener:(n,f)=>events.set(n,f)},setTimeout:()=>1,clearTimeout(){},Cloud:{getSyncState:()=>({owner:user}),getToken:async()=>user?'token':null,syncNow:async()=>true},Dashboard:{getImportTargetId:()=>folder},Batch:{open:d=>opened.push(d)},escapeHtml:s=>String(s).replace(/</g,'&lt;').replace(/"/g,'&quot;'),toast(){},fetch:async(_,init)=>{const b=JSON.parse(init.body);requests.push(b);if(b.action==='list')return {ok:!listFailure,json:async()=>listFailure?{error:'service_unavailable'}:{jobs}};if(b.action==='get')return {ok:true,json:async()=>({job:jobs.find(j=>j.id===b.id),pages:[]})};return {ok:true,json:async()=>({})};}});
+ ctx.localStorage={getItem:key=>seen.get(key)??null,setItem:(key,value)=>seen.set(key,value)};
  ctx.askConfirm=(title,text,callback)=>confirmations.push({title,text,callback});
  const originalFetch=ctx.fetch;ctx.fetch=async(url,opt)=>{const b=JSON.parse(opt.body);if(b.action==='discard'){requests.push(b);if(discardFailure)return {ok:false,json:async()=>({error:'service_unavailable'})};jobs=jobs.filter(j=>j.id!==b.id);return {ok:true,json:async()=>({discarded:true})};}return originalFetch(url,opt);};
  vm.runInContext(source+'\nthis.api=ReceiptJobs;',ctx);events.get('DOMContentLoaded')();
@@ -84,6 +85,64 @@ test('inclusão automática avisa no sino, mostra moeda original e marca como vi
  assert.doesNotMatch(html,/Conferir e incluir/);
  await h.node('#hero-notifications').fire('click');await settle();
  assert.equal(h.node('#receipt-notification-count').classList.contains('hidden'),true);
+});
+
+test('exceções de foto ficam no histórico com motivos e sem cobrança depois de vistas',async()=>{
+ const seen=new Map();
+ const photo={...job('ready','photo'),photo_notice:{
+  items:[{desc:'Café',amount:12,currency:'BRL',type:'despesa'}],
+  pending:[{name:'Feira',reason:'Possível repetição'},{name:'Loja <teste>',reason:'Valor <incerto>'}],duplicates:1,excluded:2}};
+ const h=setup([photo],seen);await settle();
+ const badge=h.node('#receipt-notification-count'),panel=h.node('#receipt-jobs');
+ assert.equal(badge.textContent,'1');assert.match(h.node('#receipt-notification-announcement').textContent,/Leitura concluída/);
+ const html=h.node('[data-jobs-list]').innerHTML;
+ assert.match(html,/doc-finished/);assert.doesNotMatch(html,/doc-attention|Ver pendência|para conferir|Conferir e incluir/);
+ assert.match(html,/1 lançamento incluído automaticamente/);assert.match(html,/2 itens não incluídos automaticamente/);
+ assert.match(html,/Possível repetição/);assert.match(html,/Loja &lt;teste> · Valor &lt;incerto>/);
+ assert.match(html,/1 já registrado/);assert.match(html,/2 fora de receitas/);
+ assert.match(html,/Corrigir itens \(opcional\)/);assert.match(html,/Ver lançamentos/);
+ await h.node('#hero-notifications').fire('click');await settle();
+ assert(badge.classList.contains('hidden'));assert.equal(h.node('#receipt-notification-announcement').textContent,'');
+ await h.node('#receipt-notifications-close').fire('click');await h.api.refresh();assert(badge.classList.contains('hidden'));
+ const again=setup([photo],seen);await settle();
+ assert(again.node('#receipt-notification-count').classList.contains('hidden'));
+ again.setFolder('second');await again.api.refresh();assert.equal(again.node('#receipt-notification-count').textContent,'1');
+ await h.node('#hero-notifications').fire('click');await settle();
+ await panel.fire('click',{target:{closest:()=>({dataset:{job:'photo',action:'open'}})}});
+ assert.equal(h.opened[0].title,'Correção opcional da foto');assert(!h.requests.some(r=>r.action==='commit'));
+});
+
+test('foto sem inclusão não ganha atalho de lançamentos nem esconde erro ou documento manual',async()=>{
+ const partial={...job('ready','photo'),photo_notice:{items:[],pending:[{reason:'Leitura incompleta'}]}};
+ const h=setup([partial]);await settle();
+ const html=h.node('[data-jobs-list]').innerHTML;
+ assert.match(html,/Nenhum lançamento novo/);assert.match(html,/1 item não incluído automaticamente/);
+ assert.match(html,/Leitura incompleta/);assert.doesNotMatch(html,/Ver lançamentos|Conferir e incluir/);
+ await h.node('#hero-notifications').fire('click');await settle();
+ h.setJobs([partial,job('ready','manual'),{...job('ready','old'),photo_notice:{problem:'A pasta precisa ser sincronizada.'}}]);
+ await h.api.refresh();
+ assert.equal(h.node('#receipt-notification-count').textContent,'2');
+ assert.match(h.node('[data-jobs-list]').innerHTML,/Conferir e incluir/);
+ assert.match(h.node('[data-jobs-list]').innerHTML,/A pasta precisa ser sincronizada/);
+ h.setJobs([{...partial,status:'committed',photo_corrected_count:1}]);await h.api.refresh();
+ assert.match(h.node('[data-jobs-list]').innerHTML,/após ajuste/);assert.doesNotMatch(h.node('[data-jobs-list]').innerHTML,/Corrigir itens/);
+});
+
+test('erros de leitura preservam o motivo e a retomada, sem solicitar aprovação ou exibir dados internos',async()=>{
+ const reasons={chave_ia_recusada:/recusou a chave/,configuracao_ia:/não está configurada/,saldo_ia:/sem créditos/,
+  tempo_ia:/tempo de leitura/,page_too_dense:/tamanho permitido/,resposta_incompleta:/leitura incompleta/,
+  arquivo_indisponivel:/arquivo não está disponível/,arquivo_invalido:/envio original/,leitura_indisponivel:/serviço de leitura está indisponível/};
+ const h=setup();await settle();await h.node('#hero-notifications').fire('click');await settle();
+ for(const [error,reason] of Object.entries(reasons)){
+  h.setJobs([{...job('error'),error,photo_notice:{pending:[{reason:'Conferir leitura'}]}}]);await h.api.refresh();
+  const html=h.node('[data-jobs-list]').innerHTML;
+  assert.match(html,reason);assert.match(html,/doc-attention/);assert.match(html,/Retomar leitura/);
+  assert.doesNotMatch(html,/Corrigir itens|Conferir|pendência|incluído automaticamente/);
+  assert.equal(h.node('#receipt-notification-count').textContent,'1');
+ }
+ h.setJobs([{...job('error'),error:'detalhe-interno',retry_count:3}]);await h.api.refresh();
+ const html=h.node('[data-jobs-list]').innerHTML;
+ assert.match(html,/Leitura interrompida/);assert.doesNotMatch(html,/detalhe-interno|Retomar leitura/);
 });
 
 test('sino da fatura soma somente os valores impressos e diferencia pagamentos de outros créditos',async()=>{

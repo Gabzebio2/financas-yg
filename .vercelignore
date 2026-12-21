@@ -9,6 +9,8 @@
 !/lib
 !/server
 !/api/receipt.js
+!/api/stripe-test.js
+!/js/stripe-test.js
 !/api/whatsapp-config.js
 !/api/whatsapp.js
 !/css/design.css

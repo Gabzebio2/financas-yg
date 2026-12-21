@@ -229,6 +229,49 @@ test('trocar de conta durante a criação impede enviar o arquivo na sessão seg
  h.login('user-b');gate.resolve();await assert.rejects(pending,/context_changed/);assert.deepEqual(calls,['create']);
 });
 
+test("falha temporária nas opções de acesso se recupera ao reconectar e não multiplica consultas", async () => {
+  const h = harness();
+  h.server.settingsFail = true;
+  await h.ready();
+  assert.equal(h.cloud.getAuthOptions().signupsAllowed, null);
+  assert.ok(h.cloud.getAuthOptions().error);
+  h.context.navigator.onLine = false;
+  h.context.window.fire("focus");
+  assert.equal(h.network.length, 1);
+  h.server.settingsFail = false;
+  h.server.disableSignup = true;
+  const gate = deferred();
+  h.server.settingsGate = gate;
+  h.context.navigator.onLine = true;
+  h.context.window.fire("online");
+  h.context.window.fire("focus");
+  h.context.document.fire("visibilitychange");
+  assert.equal(h.network.length, 2);
+  assert.equal(h.cloud.getAuthOptions().signupsAllowed, null);
+  gate.resolve(); await settle();
+  assert.equal(h.cloud.getAuthOptions().error, null);
+  assert.equal(h.cloud.getAuthOptions().signupsAllowed, false);
+  assert.equal(h.cloud.getAuthOptions().passkeysEnabled, true);
+  h.context.window.fire("focus");
+  assert.equal(h.network.length, 2);
+  assert.equal(h.server.passkeyCalls.length, 0);
+});
+
+test("tentativas ao voltar à janela têm intervalo e não rodam em segundo plano", async () => {
+  const h = harness();
+  h.server.settingsFail = true;
+  await h.ready();
+  h.context.document.visibilityState = "hidden";
+  h.context.window.fire("online");
+  assert.equal(h.network.length, 1);
+  h.context.document.visibilityState = "visible";
+  h.context.document.fire("visibilitychange");
+  await settle();
+  h.context.window.fire("focus"); await settle();
+  assert.equal(h.network.length, 2);
+  assert.equal(h.cloud.getAuthOptions().passkeysEnabled, null);
+});
+
 test("settings antigo não habilita passkeys no novo projeto e falha preserva estado desconhecido", async () => {
   const h = harness({ origin: "http://localhost" }), gate = deferred(); h.server.settingsGate = gate;
   h.cloud.ensureClient(); h.config(); h.server.enabled = false;

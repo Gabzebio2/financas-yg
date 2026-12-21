@@ -3,7 +3,8 @@ import {planDocumentImport} from './document-plan.mjs';
 import * as categoryModule from '../../../js/transaction-categories.js';
 const transactionCategories = categoryModule.default || globalThis.TransactionCategories;
 export const BUCKET='receipt-documents';
-export const CURRENCIES=['BRL','PYG','CLP','USD','EUR','GBP','USDT','USDC'];
+const PRECISION={BRL:2,PYG:0,CLP:0,USD:2,EUR:2,GBP:2,USDT:6,USDC:6};
+export const CURRENCIES=Object.keys(PRECISION);
 export async function readJobRequest(request, maxBytes = 8500000) {
   if (Number(request.headers.get('content-length')) > maxBytes) throw Error('payload_too_large');
   if (!request.body) throw Error('invalid_request');
@@ -50,17 +51,51 @@ export async function verifyWake(value,secret,scope='receipt-wake',now=Date.now(
  return crypto.subtle.verify('HMAC',key,Uint8Array.from(signature.match(/../g),s=>parseInt(s,16)),new TextEncoder().encode(scope+'.'+stamp+'.'+nonce));
 }
 export function bytesToBase64(bytes){let s='';for(let i=0;i<bytes.length;i+=8192)s+=String.fromCharCode(...bytes.subarray(i,i+8192));return btoa(s);}
+// A third look may complete a partial photo, but it must never replace an
+// already usable row with a different amount, date or receipt reference.
+function corroborates(previous, current){
+ const entries=current?.photoPlan?.entries;
+ if(!Array.isArray(entries))return false;
+ const remaining=entries.filter(e=>e?.tx).map(e=>e.tx);
+ for(const {tx} of previous.photoPlan.entries){
+  if(!tx)continue;
+  const index=remaining.findIndex(t=>t.amount===tx.amount&&t.currency===tx.currency&&t.type===tx.type&&
+   t.date===tx.date&&t.installment===tx.installment&&t.cashback?.amount===tx.cashback?.amount&&
+   t.cashback?.currency===tx.cashback?.currency&&t.referenceId===tx.referenceId&&t.account===tx.account&&
+   typeof t.desc==='string'&&typeof tx.desc==='string'&&t.desc.trim().toLowerCase()===tx.desc.trim().toLowerCase());
+  if(index<0)return false;
+  remaining.splice(index,1);
+ }
+ return remaining.length>0 && entries.length>=previous.photoPlan.entries.length;
+}
+// Manual confirmations and pending PDF reads can arrive independently of the
+// current document reader. Verify each monetary field before the commit RPC.
+function validAmount(value,currency){
+ if(typeof currency!=='string'||!Object.hasOwn(PRECISION,currency)||!Number.isFinite(value)||value<=0)return false;
+ const digits=PRECISION[currency];
+ return Number.isSafeInteger(Math.round(value*10**digits)) && Number(value.toFixed(digits))===value;
+}
+function calendarDate(value) {
+ return typeof value==='string' && /^(?!0000)\d{4}-\d{2}-\d{2}$/.test(value) &&
+   Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0,10)===value;
+}
 export function cleanTransactions(txs){
  if(!Array.isArray(txs)||!txs.length||txs.length>10000)throw Error('invalid_transactions');
  return txs.map(t=>{
-  if(!t||typeof t.date!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(t.date)||Number.isNaN(Date.parse(t.date))||new Date(t.date).toISOString().slice(0,10)!==t.date||!Number.isFinite(t.amount)||t.amount<=0||t.amount>Number.MAX_SAFE_INTEGER||!CURRENCIES.includes(t.currency)||!['receita','despesa'].includes(t.type)||typeof t.desc!=='string'||!t.desc.trim())throw Error('invalid_transaction');
-  const out={date:t.date,desc:t.desc.trim().slice(0,1000),amount:t.amount,currency:t.currency,type:t.type,category:String(t.category||'Outros').slice(0,80),account:String(t.account||'').slice(0,100),groupId:t.groupId?String(t.groupId).slice(0,160):null,fixed:t.fixed===true,installment:typeof t.installment==='string'&&/^\d{1,3}\/\d{1,3}$/.test(t.installment)?t.installment:null,totalValue:Number.isFinite(t.totalValue)&&t.totalValue>0?t.totalValue:null};
-  if(t.cashback&&Number.isFinite(t.cashback.amount)&&t.cashback.amount>0&&CURRENCIES.includes(t.cashback.currency))out.cashback={amount:t.cashback.amount,currency:t.cashback.currency};
+  if(!t||!calendarDate(t.date)||!validAmount(t.amount,t.currency)||!['receita','despesa'].includes(t.type)||typeof t.desc!=='string'||!t.desc.trim())throw Error('invalid_transaction');
+  if(t.totalValue!=null&&!validAmount(t.totalValue,t.currency))throw Error('invalid_transaction');
+  if(t.cashback!=null&&!validAmount(t.cashback.amount,t.cashback.currency))throw Error('invalid_transaction');
+  if(t.installment!=null&&t.installment!==''){
+   const part=typeof t.installment==='string' && /^(\d{1,3})\/(\d{1,3})$/.exec(t.installment);
+   if(!part||+part[1]<1||+part[2]<2||+part[1]>+part[2])throw Error('invalid_transaction');
+  }
+  const out={date:t.date,desc:t.desc.trim().slice(0,1000),amount:t.amount,currency:t.currency,type:t.type,category:String(t.category||'Outros').slice(0,80),account:String(t.account||'').slice(0,100),groupId:t.groupId?String(t.groupId).slice(0,160):null,fixed:t.fixed===true,installment:t.installment||null,totalValue:t.totalValue??null};
+  if(t.cashback)out.cashback={amount:t.cashback.amount,currency:t.cashback.currency};
   for(const k of ['referenceId','sourceEvidence'])if(typeof t[k]==='string')out[k]=t[k].slice(0,2000);
   if(Number.isInteger(t.sourcePage)&&t.sourcePage>0&&t.sourcePage<=120)out.sourcePage=t.sourcePage;
   for(const key of ['billDueDate','billClosingDate']) {
    const date=t[key];
-   if(typeof date==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(date)&&Number.isFinite(Date.parse(date))&&new Date(date).toISOString().slice(0,10)===date)out[key]=date;
+   if(calendarDate(date))out[key]=date;
   }
   if(out.billDueDate || out.billClosingDate)out.billDateObserved=t.billDateObserved===true;
   if(out.billDateObserved && Number.isInteger(t.cardBestPurchaseDay) && t.cardBestPurchaseDay>=1 && t.cardBestPurchaseDay<=31)out.cardBestPurchaseDay=t.cardBestPurchaseDay;
@@ -68,9 +103,9 @@ export function cleanTransactions(txs){
   if(t.categoryEdited===true && typeof t.category==='string' && t.category.trim())out.categoryEdited=true;
   if(['card','transfer','card_payment'].includes(t.c6Section))out.c6Section=t.c6Section;
   if (t.seriesKey != null || t.purchaseDate != null) {
-   const key=t.seriesKey, date=t.purchaseDate, parts=(out.installment || '').split('/').map(Number);
-   if (typeof key!=='string' || !key.startsWith('c6:v1:') || key.length>2000 || !parts[0] || parts[0]>parts[1] ||
-       typeof date!=='string' || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(Date.parse(date)) || new Date(date).toISOString().slice(0,10)!==date) throw Error('invalid_transaction');
+   const key=t.seriesKey, date=t.purchaseDate;
+   if (typeof key!=='string' || !key.startsWith('c6:v1:') || key.length>2000 || !out.installment ||
+       !calendarDate(date)) throw Error('invalid_transaction');
    out.seriesKey=key;
    out.purchaseDate=date;
    if (t.groupId===key) out.groupId=null;
@@ -180,6 +215,26 @@ export function createBackend({url,serviceKey,publicKey,fetcher=fetch}){
      if(result.itens[index])result.itens[index].categoria=entry.tx.category;
    }
  }
+ // A leased page can be claimed again only after the current worker has
+ // released it. The job stays in processing, so the existing scheduler and
+ // the original upload, ownership and expiry checks still apply.
+ async function recheckPhoto(p,result){
+  const entries=result?.photoPlan?.entries;
+  if(p.context?.photoAuto!==true || !p.media_type?.startsWith('image/') ||
+     !Array.isArray(entries) || !entries.some(entry=>!entry?.tx))return false;
+  if(!p.first_result){
+    if(result.reviewMode==='automatic')result.reviewMode='pending';
+    return false;
+  }
+  if(p.audit_retries!==0 || result.reviewMode!=='compared' || !uuid(p.lease_token))return false;
+  const filter='job_id=eq.'+p.job_id+'&page_index=eq.'+p.page_index+'&lease_token=eq.'+p.lease_token+
+    '&audit_retries=eq.0&result=is.null&lease_until=gt.'+encodeURIComponent(new Date().toISOString())+'&select=page_index';
+  await patch('receipt_job_pages',filter,{first_result:result,audit_retries:1,attempts:0,
+    lease_token:null,lease_until:null,error_code:null,next_attempt_at:new Date().toISOString()});
+  // If no row matched, the lease expired or another worker took over.
+  // Neither case authorizes this worker to finalize the stale page.
+  return true;
+ }
  async function work(){
   // A cleanup outage must not stop reading; the next cron run retries deletion.
   await cleanup().catch(()=>console.warn('receipt_cleanup_retry'));
@@ -206,15 +261,33 @@ export function createBackend({url,serviceKey,publicKey,fetcher=fetch}){
     }
    }
    const previousHeading=await previousImageHeading(p);
-   const body=JSON.stringify({image:{media_type:p.media_type,data:bytesToBase64(bytes)},documentContext:p.context,...(sourceHeader?{sourceHeader}:{}),...(previousHeading?{previousHeading}:{}),first:p.first_result,categories:task.categories,cards:task.cards,mode:p.quick?'quick':'full'});
+   const first=p.context?.photoAuto===true && p.first_result?.photoPlan ? {
+    itens:p.first_result.itens,excluded:p.first_result.excluded,partial:p.first_result.partial,
+    avisos:p.first_result.avisos?.length?['recheck']:[]
+   }:p.first_result;
+   const body=JSON.stringify({image:{media_type:p.media_type,data:bytesToBase64(bytes)},documentContext:p.context,...(sourceHeader?{sourceHeader}:{}),...(previousHeading?{previousHeading}:{}),first,categories:task.categories,cards:task.cards,mode:p.quick?'quick':'full'});
    if(body.length>4400000)throw Error('page_too_dense');
    const read=await fetcher('https://financas-yg.vercel.app/api/receipt-worker',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body,signal:AbortSignal.timeout(115000),redirect:'error'});
-   const result=await read.json();if(!read.ok)throw Error(result.error||'leitura_indisponivel');
-   await applyPhotoHistory(p,result,task.categories);
-   await rpc('receipt_finish',{p_job:p.job_id,p_index:p.page_index,p_lease:p.lease_token,p_result:result});
+   let result=await read.json();
+   if(!read.ok)throw Error(read.status===502 && result.error==='configuracao_ia'?'chave_ia_recusada':result.error||'leitura_indisponivel');
+   if(!await recheckPhoto(p,result)){
+    if(p.audit_retries===1 && p.context?.photoAuto===true && p.first_result?.reviewMode==='compared' &&
+       Array.isArray(p.first_result.photoPlan?.entries) && !corroborates(p.first_result,result))result=p.first_result;
+    await applyPhotoHistory(p,result,task.categories);
+    await rpc('receipt_finish',{p_job:p.job_id,p_index:p.page_index,p_lease:p.lease_token,p_result:result});
+   }
   }catch(e){
-   const allowed=['saldo_ia','configuracao_ia','resposta_incompleta','tempo_ia','page_too_dense','arquivo_indisponivel','arquivo_invalido'];
-   await rpc('receipt_finish',{p_job:p.job_id,p_index:p.page_index,p_lease:p.lease_token,p_error:allowed.includes(e.message)?e.message:'leitura_indisponivel'});
+   const allowed=['saldo_ia','configuracao_ia','chave_ia_recusada','resposta_incompleta','tempo_ia','page_too_dense','arquivo_indisponivel','arquivo_invalido'];
+   const error=allowed.includes(e.message)?e.message:'leitura_indisponivel';
+   // receipt_claim returns the counter BEFORE this attempt. If the optional
+   // comparison fails three times, keep the independently validated rows.
+   if((p.attempts===2 || error==='page_too_dense') && p.audit_retries===1 && p.context?.photoAuto===true &&
+      p.first_result?.reviewMode==='compared' && Array.isArray(p.first_result.photoPlan?.entries) &&
+      ['tempo_ia','resposta_incompleta','leitura_indisponivel','page_too_dense'].includes(error)){
+     await rpc('receipt_finish',{p_job:p.job_id,p_index:p.page_index,p_lease:p.lease_token,p_result:p.first_result});
+   }else{
+     await rpc('receipt_finish',{p_job:p.job_id,p_index:p.page_index,p_lease:p.lease_token,p_error:error});
+   }
   }
   // Stop the chain when no eligible task remains. Cron also recovers abandoned leases.
   await wake();

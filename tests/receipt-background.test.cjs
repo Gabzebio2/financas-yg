@@ -39,6 +39,34 @@ test('background transactions preserve the debit and cashback without counting r
  assert.equal(got.length,1);assert.equal(got[0].amount,8.78);assert.equal(got[0].currency,'USD');assert.deepEqual(got[0].cashback,{amount:.08,currency:'USD'});assert.equal(got[0].id,undefined);assert.equal(got[0].user_id,undefined);
  for(const change of [{amount:0},{amount:NaN},{date:'2026-02-30'},{currency:'FAKE'},{type:'cashback'}])assert.throws(()=>cleanTransactions([{...got[0],...change}]));
 });
+test('confirmação rejeita todo o lote antes da gravação se uma linha tiver precisão ou parcela inválida',async()=>{
+ const {createBackend}=await core(),commits=[];
+ const backend=createBackend({url:'https://db.invalid',publicKey:'public',serviceKey:'private',fetcher:async(raw,options={})=>{
+  const path=new URL(raw).pathname;
+  if(path==='/rest/v1/receipt_jobs')return json([{id,status:'ready'}]);
+  if(path==='/rest/v1/receipt_job_pages')return json([]);
+  if(path==='/rest/v1/rpc/receipt_commit'){commits.push(JSON.parse(options.body));return json({transactions:[]});}
+  throw Error('unexpected '+path);
+ }});
+ const commit=transactions=>backend.userAction(user,{id,action:'commit',transactions});
+ const tx={date:'2026-01-02',desc:'Compra',amount:0.29,currency:'BRL',type:'despesa'};
+ for(const change of [
+  {amount:1.111},{amount:0.5,currency:'PYG'},{amount:0.0000001,currency:'USDT'},
+  {amount:Number.MAX_SAFE_INTEGER,currency:'USD'},{cashback:{amount:0.123,currency:'EUR'}},
+  {cashback:{amount:1,currency:'DEFAULT'}},{totalValue:1.111},
+  {installment:'5/2'},{installment:'0/5'},{installment:'1/1'},{installment:'3'}
+ ])await assert.rejects(commit([tx,{...tx,...change}]),/invalid_transaction/,JSON.stringify(change));
+ assert.equal(commits.length,0);
+ const values={BRL:0.29,USD:21.83,GBP:1.99,EUR:2.55,CLP:1,PYG:50000,USDT:0.000001,USDC:1.123456};
+ await commit(Object.entries(values).map(([currency,amount])=>({...tx,currency,amount,installment:'100/120',totalValue:amount,cashback:{amount,currency}})));
+ assert.equal(commits.length,1);
+ const stored=commits[0].p_txs;
+ assert.deepEqual(Object.fromEntries(stored.map(t=>[t.currency,t.amount])),values);
+ for(const item of stored){
+  assert.equal(item.installment,'100/120');
+  assert.deepEqual(item.cashback,{amount:item.amount,currency:item.currency});
+ }
+});
 test('programação C6 conserva cada posição e a data da compra na gravação',async()=>{
  const {cleanTransactions}=await core();
  const key='c6:v1:["2026-08-11",5,"loja","BRL","despesa","c6",164.9,1]';

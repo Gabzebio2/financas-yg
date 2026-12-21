@@ -6,6 +6,7 @@
         { "key": "X-Frame-Options", "value": "DENY" },
         { "key": "X-Content-Type-Options", "value": "nosniff" },
         { "key": "Referrer-Policy", "value": "no-referrer" },
+        { "key": "Permissions-Policy", "value": "geolocation=(), microphone=(), payment=(), usb=(), display-capture=()" },
         { "key": "Content-Security-Policy", "value": "frame-ancestors 'none'; script-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'" }
       ]
     },

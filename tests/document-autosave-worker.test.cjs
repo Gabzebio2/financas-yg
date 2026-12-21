@@ -38,3 +38,22 @@ test('an unresolved source triggers a reread instead of committing a partial bat
  await backend.work();assert(calls.includes('/rest/v1/rpc/receipt_retry_document_coverage'));
  assert(!calls.includes('/rest/v1/rpc/receipt_finish_auto_document'));
 });
+test('PDF pré-existente com casas decimais inválidas volta à conferência sem gravar parcialmente',async()=>{
+ const {createBackend}=await import('../supabase/functions/receipt-jobs/core.mjs');
+ const calls=[];
+ const items=[1.23,2.123].map((valor,i)=>({data:'2026-01-02',descricao:'Compra '+i,valor,moeda:'BRL',tipo:'despesa',evidencia:'Linha '+i,revisar:[]}));
+ const page={document_id:'d',context:{pageStart:1,totalPages:1},media_type:'application/pdf',
+  result:{itens:items,excluded:[],avisos:[],reviewMode:'compared',partial:false,verified:true,coverage:{complete:true,unreadablePages:[]},
+    ledger:{monetaryLines:2,accounted:2,duplicates:[],missing:[]}}};
+ const backend=createBackend({url:'https://db.invalid',serviceKey:'test',publicKey:'test',fetcher:async raw=>{
+  const path=new URL(raw).pathname;calls.push(path);
+  if(path.endsWith('/receipt_claim_auto_document'))return Response.json({id:'j',user_id:'u',folder_id:'f',categories:['Outros']});
+  if(path.endsWith('/receipt_job_pages'))return Response.json([page]);
+  if(path.endsWith('/pastas'))return Response.json([{updated_at:'2026-01-03T12:00:00Z',data:{transactions:[]}}]);
+  if(path.endsWith('/receipt_claim'))return Response.json(null);
+  return Response.json([]);
+ }});
+ await backend.work();
+ assert.ok(calls.includes('/rest/v1/rpc/receipt_retry_document_coverage'));
+ assert.ok(!calls.includes('/rest/v1/rpc/receipt_finish_auto_document'));
+});

@@ -36,3 +36,37 @@ test('59 operações em duas páginas são recuperadas mesmo com omissões da IA
  assert.match(requests[1].input[0].content[1].text,/"currency":"PYG"/);
  assert(!requests[1].input[0].content[1].text.includes('Compra ficticia 2\n'));
 });
+test('segunda leitura do Ueno recupera linhas omitidas direto do PDF quando todos os saldos fecham',async t=>{
+ const f=await fixture();
+ let calls=0;
+ t.mock.method(global,'fetch',async()=>{calls++;throw Error('leitura externa indisponível');});
+ const result=await readPage({image:{media_type:'application/pdf',data:f.pages[1]},sourceHeader:f.pages[0],
+   first:{itens:[{valor:0.01,moeda:'USD',descricao:'Errado',linhas:[5]}]},categories:['Outros'],cards:['Ueno'],
+   context:{pageStart:2,pageEnd:2,totalPages:2}},'test');
+ assert.equal(calls,0);
+ assert.equal(result.provider,'pdf');
+ assert.equal(result.verified,true);
+ assert.equal(result.reviewMode,'compared');
+ assert.equal(result.statementCheck.rows,27);
+ assert.deepEqual(result.itens.map(i=>i.valor*(i.tipo==='despesa'?-1:1)),f.rows.slice(32).map(r=>r.amount));
+ assert.ok(result.itens.every(i=>i.moeda==='PYG'));
+});
+test('saldo divergente no original impede recuperação automática mesmo com rascunho marcado como verificado',async t=>{
+ const {PDFDocument,StandardFonts}=require('../lib/pdf-lib.min.js');
+ const doc=await PDFDocument.create(),page=doc.addPage(),font=await doc.embedFont(StandardFonts.Helvetica);
+ const {lines}=base();
+ lines[2]='Saldo final 999.999';
+ lines.forEach((line,i)=>page.drawText(line,{x:25,y:740-i*18,size:9,font}));
+ let calls=0;
+ t.mock.method(global,'fetch',async()=>{
+   calls++;
+   return {ok:true,json:async()=>({status:'completed',output:[{content:[{type:'output_text',text:JSON.stringify({...raw(),completo:true})}]}]})};
+ });
+ const result=await readPage({image:{media_type:'application/pdf',data:await doc.saveAsBase64()},
+   first:{itens:[],verified:true,statementCheck:{source:'ueno_importe'}},categories:['Outros'],cards:['Ueno'],
+   context:{pageStart:1,pageEnd:1,totalPages:1}},'test');
+ assert.equal(calls,1);
+ assert.equal(result.verified,false);
+ assert.equal(result.statementCheck,undefined);
+ assert.ok(result.avisos.some(msg=>msg.includes('saldos')));
+});

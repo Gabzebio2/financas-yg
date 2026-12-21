@@ -52,6 +52,74 @@ test('prompt exige débito efetivo, comparação com original e cashback fora de
 });
 
 const imageLedger={lines:[],moneyLines:[],text:'',pdf:false};
+test('valor, cashback e parcela inválidos não passam pela conferência rápida',()=>{
+ const read=change=>normalize(raw({itens:[row({linhas:[],...change})],excluidos:[]}),imageLedger);
+ for(const change of [
+   {valor:1.123,moeda:'BRL'},{valor:1.2,moeda:'PYG'},{valor:1.1,moeda:'CLP'},
+   {valor:0.0000001,moeda:'USDC'},{valor:Number.MAX_SAFE_INTEGER,moeda:'USD'},
+   {cobranca:{valor:1.123,moeda:'USD',origem:'debito_explicito'}},
+   {cobranca:{valor:null,moeda:'USD',origem:'usd_abaixo_local'}},
+   {cashback:{valor:0.123,moeda:'BRL'}},{cashback:{valor:1,moeda:''}},
+   {parcela:'5/2'},{parcela:'0/3'},{parcela:'1/1'}
+ ]){
+   const result=read(change);
+   assert.equal(result.itens.length,1);
+   assert.equal(result.itens[0].invalid,true,JSON.stringify(change));
+   assert.ok(result.itens[0].revisar.length);
+   assert.equal(result.verified,false);
+   assert.equal(canFinishQuick(result),false);
+ }
+ for(const change of [{valor:0.29,moeda:'BRL'},{valor:3000,moeda:'PYG'},{valor:0.000001,moeda:'USDT'},
+   {cashback:{valor:0.000001,moeda:'USDC'}},{cashback:{valor:null,moeda:''}},{parcela:'2/2'}]){
+   const result=read(change);
+   assert.equal(result.itens[0].invalid,false,JSON.stringify(change));
+   assert.equal(canFinishQuick(result),true);
+ }
+ assert.equal(read({valor:1.123,moeda:'BRL'}).itens[0].valor,null);
+ assert.equal(read({cashback:{valor:1.123,moeda:'BRL'}}).itens[0].cashback.valor,null);
+ assert.equal(read({cobranca:{valor:null,moeda:'USD',origem:'usd_abaixo_local'}}).itens[0].valor,null);
+});
+test('grafias de parcelas aceitas no planejamento conservam posição e total após normalização',()=>{
+ for(const parcela of ['Parcela 2/3','cuota 2 de 3','Parc. 2 / 3','2 of 3']){
+   const result=normalize(raw({itens:[row({parcela})]}),ledger);
+   assert.equal(result.itens[0].parcela,'2/3');
+   assert.equal(result.verified,true);
+ }
+ assert.equal(normalize(raw({itens:[row({parcela:'Parcela 5/2'})]}),ledger).verified,false);
+});
+test('recupera datas inequívocas e avisos apenas informativos, preservando dúvidas financeiras',()=>{
+ const read=(data,warning)=>normalize(raw({itens:[row({data,incertezas:['Cartão não identificado.']})],avisos:[warning]}),ledger);
+ for(const data of ['25/11/2026','25 de novembro de 2026','25 de noviembre del 2026']){
+   const result=read(data,'Cashback separado.');
+   assert.equal(result.itens[0].data,'2026-11-25');
+   assert.equal(result.verified,true);
+ }
+ for(const date of ['11/12/2026','31/02/2026','Hoje','25 de novembro','25/11/2026 ou 26/11/2026']){
+   assert.equal(canFinishQuick(read(date,'Cartão não identificado.')),false);
+ }
+ for(const warning of ['Cartão não identificado e débito incerto','Cashback separado, confira a moeda','Conversão local ignorada e valor cortado']){
+   const result=read('2026-11-25',warning);
+   assert.equal(result.verified,false);
+   assert.deepEqual(result.avisos,[warning]);
+ }
+});
+test('uma única releitura compara a pendência com o original sem enviar avisos da página nem dados da pasta',async t=>{
+ const calls=[];
+ t.mock.method(global,'fetch',async(_,init)=>{
+   calls.push(JSON.parse(init.body));
+   const data=raw({itens:[row({linhas:[]})],excluidos:[],leituraVisual:{layout:'individual',cabecalhos:[],movimentosVisiveis:1,ultimaDescricao:'Compra'}});
+   return {ok:true,json:async()=>({status:'completed',output:[{content:[{type:'output_text',text:JSON.stringify(data)}]}]})};
+ });
+ const first=normalize(raw({itens:[row({valor:null,linhas:[]})],excluidos:[],avisos:['aviso-privado-de-teste']}),imageLedger);
+ first.photoPlan={entries:[{tx:{desc:'privado-da-pasta'}}]};
+ const result=await readPage({image:{media_type:'image/jpeg',data:'YWJj'},first,mode:'quick',categories:['Outros'],cards:[],context:{pageStart:1,pageEnd:1,totalPages:1}},'test');
+ assert.equal(calls.length,1);
+ assert.match(calls[0].instructions,/itens pendentes do rascunho.*1/i);
+ assert.doesNotMatch(JSON.stringify(calls),/aviso-privado-de-teste|privado-da-pasta/);
+ assert.equal(result.reviewMode,'compared');
+ assert.equal(result.verified,true);
+ assert.equal(result.itens[0].valor,21.83);
+});
 test('débito identificado vence valor local sem converter ou subtrair cashback',()=>{
  const r=normalize(raw({itens:[row({valor:43,moeda:'BRL',linhas:[],cobranca:{valor:8.78,moeda:'USD',origem:'usd_abaixo_local'},cashback:{valor:0.08,moeda:''}})],excluidos:[]}),imageLedger);
  assert.equal(r.itens[0].valor,8.78);assert.equal(r.itens[0].moeda,'USD');assert.deepEqual(r.itens[0].cashback,{valor:0.08,moeda:'USD'});assert.equal(canFinishQuick(r),true);

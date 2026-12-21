@@ -4,9 +4,11 @@ const BusinessPanel = (() => {
   const el=id=>document.getElementById(id);
   const esc=value=>escapeHtml(String(value));
   const isoLabel=date=>date.split('-').reverse().join('/');
-  const localeAmount=v=>new Intl.NumberFormat('pt-BR',{minimumFractionDigits:2,maximumFractionDigits:2}).format(v);
   const signed=t=>t.type==='despesa'?-t.amount:t.amount;
-  const money=(v,c)=>localeAmount(v)+' '+c;
+  const money=(v,c)=>{
+    const digits=Math.max(2,curFrac(c));
+    return new Intl.NumberFormat('pt-BR',{minimumFractionDigits:digits,maximumFractionDigits:digits}).format(v)+' '+c;
+  };
   const owner=()=>typeof Cloud!=='undefined'?Cloud.getSyncState().owner:null;
   let currentId=null, selected='', context=null, preview=null, generation=0, initial=new Map();
   function folder(){
@@ -111,7 +113,7 @@ const BusinessPanel = (() => {
     const offset=rail.scrollLeft;
     const largest=visible.reduce((n,d)=>Math.max(n,Math.abs(model.groups.get(d)?.total||0)),1);
     rail.innerHTML=visible.map(d=>{
-      const week=model.groups.get(d),label=week?money(week.total/100,model.unit):'Sem registro';
+      const week=model.groups.get(d),label=week?money(week.total/model.scale,model.unit):'Sem registro';
       return `<button type="button" class="weekly-card" data-week-date="${d}"><span class="sr-only">Semana até ${isoLabel(d)}</span>
         <span class="weekly-card-top" aria-hidden="true"><small>${d.slice(0,4)}</small><span class="weekly-check">✓</span></span>
         <strong aria-hidden="true">${formatDay.format(new Date(d+'T00:00:00Z')).replace(' de ',' ')}</strong><span class="weekly-card-value">${esc(label)}</span>
@@ -132,7 +134,7 @@ const BusinessPanel = (() => {
     el('weekly-instruction').textContent=multiple?'Marque ou desmarque semanas para somar. Arraste para ver mais.':'Arraste para navegar. Selecione uma semana para ver os ganhos por conta.';
     for(const b of el('weekly-rail').querySelectorAll('[data-week-date]'))b.setAttribute('aria-pressed',String(counted.has(b.dataset.weekDate)));
     const title=multiple?(dates.length===1?'1 semana selecionada':dates.length+' semanas selecionadas'):selected?'Semana até '+isoLabel(selected):'Nenhuma semana';
-    const value=!dates.length?'—':reported?money(total/100,model.unit):'Sem registro';
+    const value=!dates.length?'—':reported?money(total/model.scale,model.unit):'Sem registro';
     const description=!dates.length?(multiple?'Selecione os cartões que deseja somar.':'Escolha outro intervalo de datas.'):'';
     el('weekly-result').innerHTML=`<p class="weekly-result-label">Receitas selecionadas</p><strong class="weekly-result-value">${esc(value)}</strong><small class="weekly-range">${esc(title)}</small>
       ${description?`<p class="weekly-empty">${description}</p>`:''}
@@ -142,7 +144,7 @@ const BusinessPanel = (() => {
     const showShares=total>0&&rows.every(([,v])=>v>=0);
     accounts.innerHTML='<h3>Receitas por conta</h3>'+(rows.length
       ? '<ul class="weekly-accounts">'+rows.map(([account,amount])=>{
-        const value=esc(money(amount/100,model.unit));
+        const value=esc(money(amount/model.scale,model.unit));
         // Reversões negativas não compõem uma participação válida do total.
         const share=showShares?`<i class="account-share" aria-hidden="true" style="--share:${100*amount/total}%"></i>`:'';
         return `<li><span>${esc(account)}</span><strong>${value}</strong>${share}</li>`;
@@ -166,6 +168,7 @@ const BusinessPanel = (() => {
     updateSelection();reveal(date);
   }
   function render(ds){
+    if(typeof StripeTest!=='undefined')StripeTest.render(ds);
     const panel=el('weekly-panel');if(!panel)return;
     panel.classList.toggle('hidden',ds.profile!=='pj');
     if(currentId!==ds.id){
@@ -245,7 +248,7 @@ const BusinessPanel = (() => {
         state.textContent='Lendo a aba Semanal…';
         const bytes=await readSheet(file,id);
         if(version!==generation || !el('weekly-import-dialog').open)return;
-        folder();const data=WeeklyRevenue.parse(XLSX.read(bytes,{type:'array',sheets:['Semanal','semanal','SEMANAL']}),year,XLSX);
+        folder();const data=WeeklyRevenue.parse(XLSX.read(bytes,{type:'array',sheets:['Semanal','semanal','SEMANAL']}),year,XLSX,currency);
         const dates=[...new Set(data.entries.map(e=>e.date))].sort();
         await WeeklyRevenue.identifyEntries(data.entries,currency);
         if(version!==generation || !el('weekly-import-dialog').open)return;
@@ -259,6 +262,9 @@ const BusinessPanel = (() => {
         }
         state.textContent=`${data.accounts.length} contas · ${dates.length} semanas, de ${isoLabel(dates[0])} a ${isoLabel(dates.at(-1))} · ${currency}. ${counts.added} novos, ${counts.updated} atualizações.`+(counts.conflicts?' Edições feitas no app serão preservadas.':'')+(data.skipped?' Células sem valor numérico: '+data.skipped+'.':'');
         offerLegacyReview(uncertain,currency,distinct);button.textContent='Aplicar à pasta';return;
+      }
+      if(preview.currency!==currency||preview.year!==year){
+        resetPreview();state.textContent='O ano ou a moeda mudou. Leia a planilha novamente.';return;
       }
       const {data,id}=preview;
       const counts=WeeklyRevenue.apply(ds,data.entries,currency,true,uid,{distinct:preview.distinct});
@@ -293,10 +299,11 @@ const BusinessPanel = (() => {
     try{
       const ds=folder(),date=el('weekly-edit-date').value,currency=el('weekly-edit-currency').value;
       if(!isValidISODate(date))throw Error('Escolha a data de encerramento.');
+      if(ds.weekly?.currency && ds.weekly.currency!==currency)throw Error('A moeda da pasta mudou. Abra a semana novamente.');
       const entries=[];
       for(const input of el('weekly-account-inputs').querySelectorAll('input')){
         const str=input.value.trim();if(!str)continue;
-        if(!/^-?\d+(?:[.,]\d{1,2})?$/.test(str))throw Error('Use um valor como 125,50 para '+input.dataset.account+'.');
+        if(!/^-?\d+(?:[.,]\d{1,6})?$/.test(str))throw Error('Confira o valor de '+input.dataset.account+'.');
         const value=Number(str.replace(',','.')),account=input.dataset.account,old=initial.get(normalizedKey(account));
         if(!Number.isFinite(value)||Math.abs(value)>Number.MAX_SAFE_INTEGER)throw Error('Valor inválido para '+account+'.');
         if(value===old)continue;

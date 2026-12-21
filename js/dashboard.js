@@ -33,6 +33,7 @@ const Dashboard = (() => {
   let txCategoryChosen = false;
   let txCategoryHistory = null;
   let txInitialCategory = "";
+  let txInitialFields = null, initialMeta = null, initialLimit = null;
   let receiptRead = null;
   let txModalRevision = 0;
   let editingLimitId = null;
@@ -171,6 +172,8 @@ const Dashboard = (() => {
     closeOriginReview();
     receiptFilter = null;
     editingId = null;
+    txInitialFields = initialMeta = initialLimit = null;
+    editingMetaId = editingLimitId = null;
     receiptRead = null;
     txModalRevision++;
     selectedTx.clear();
@@ -188,7 +191,7 @@ const Dashboard = (() => {
   function refreshFromStore(opts) {
     if (!ds) return false;
     const loaded = Store.loadDataset(ds.id);
-    if (!loaded || (!opts?.force && loaded.updatedAt === ds.updatedAt)) return false;
+    if (!loaded || (!opts?.force && loaded.updatedAt === ds.updatedAt && !Store.datasetChanged(ds))) return false;
     ds = loaded;
     selectedTx.clear();
     undoStack.length = 0; // snapshots locais não podem reverter a sincronização
@@ -205,8 +208,20 @@ const Dashboard = (() => {
   // Lê o que está salvo agora (estado antigo) e empilha, depois grava o novo.
   const undoStack = [];
   const UNDO_MAX = 25;
+  // Uma gravação pode chegar antes do evento storage. Nunca aplique uma
+  // alteração destrutiva ou um Desfazer sobre outra versão da pasta.
+  function canWriteCurrent() {
+    if (!ds || (typeof Cloud !== "undefined" && Cloud.ownsFolder && !Cloud.ownsFolder(ds.id))) {
+      toast("A pasta não está disponível nesta conta.");
+      return false;
+    }
+    if (!Store.datasetChanged(ds)) return true;
+    refreshFromStore({ force: true });
+    toast("A pasta mudou. Confira os dados atualizados antes de tentar novamente.");
+    return false;
+  }
   function saveCur() {
-    if (!ds) return;
+    if (!canWriteCurrent()) return false;
     const previous = Store.loadDataset(ds.id);
     const prev = previous ? JSON.stringify(previous) : null;
     try {
@@ -214,7 +229,7 @@ const Dashboard = (() => {
     } catch (error) {
       // Uma gravação recusada não pode deixar o painel exibindo dados que
       // desaparecerão ao recarregar a página.
-      if (prev) ds = JSON.parse(prev);
+      if (prev) ds = previous;
       selectedTx.clear();
       renderAll();
       throw error;
@@ -224,6 +239,7 @@ const Dashboard = (() => {
       if (undoStack.length > UNDO_MAX) undoStack.shift();
     }
     updateUndoBtn();
+    return true;
   }
 
   function updateUndoBtn() {
@@ -232,6 +248,7 @@ const Dashboard = (() => {
   }
 
   function undo() {
+    if (!canWriteCurrent()) return;
     const snap = undoStack[undoStack.length - 1];
     if (!snap) { toast("Nada para desfazer."); updateUndoBtn(); return; }
     let prev;
@@ -1052,6 +1069,11 @@ const Dashboard = (() => {
     if (typeof Cloud !== "undefined" && typeof Cloud.ownsFolder === "function" && !Cloud.ownsFolder(ds.id)) return;
     const latest = Store.loadDataset(ds.id);
     if (!latest) return;
+    if (Store.datasetChanged(ds)) {
+      undoStack.length = 0;
+      selectedTx.clear();
+      updateUndoBtn();
+    }
     const anchors = latest.transactions.filter(due);
     if (!anchors.length) { ds = latest; return; }
     const ids = new Set(latest.transactions.map(t => t.id));
@@ -1356,6 +1378,7 @@ const Dashboard = (() => {
   function openMetaModal(id) {
     editingMetaId = id;
     const m = id ? ds.metas.find((x) => x.id === id) : null;
+    initialMeta = JSON.stringify(m);
     $("#modal-meta-title").textContent = m ? "Editar Meta" : "Nova Meta";
     $("#meta-name").value = m ? m.name : "";
     $("#meta-cat").innerHTML = ds.categories.map((c) => `<option value="${escapeHtml(c.name)}">${escapeHtml(c.name)}</option>`).join("");
@@ -1379,6 +1402,11 @@ const Dashboard = (() => {
   }
 
   function saveMetaModal() {
+    if (!refreshImportTarget()) return;
+    if (editingMetaId && initialMeta !== JSON.stringify(ds.metas.find(m => m.id === editingMetaId))) {
+      toast("Esta meta mudou. Abra a meta novamente para conferir os valores.");
+      return;
+    }
     const name = $("#meta-name").value.trim();
     if (!name) { toast("Dê um nome para a meta 🎯"); $("#meta-name").focus(); return; }
     let message;
@@ -1409,7 +1437,7 @@ const Dashboard = (() => {
         message = "Meta criada ✔";
       }
     }
-    saveCur();
+    if (!saveCur()) return;
     $("#modal-meta").classList.add("hidden");
     editingMetaId = null;
     renderMetas();
@@ -1445,6 +1473,7 @@ const Dashboard = (() => {
       const n = moneyStrValue(v, dc); // valor digitado na moeda do painel
       if (!Number.isFinite(n) || n <= 0) { toast("Valor inválido 💰"); return; }
       // O modal pode permanecer aberto durante uma sincronização.
+      if (!refreshImportTarget()) return;
       const current = ds.metas.find((meta) => meta.id === m.id);
       if (!current || current.category) { toast("Esta meta mudou. Abra a meta novamente para adicionar o valor."); return; }
       // Converte para a moeda em que a meta está guardada antes de somar
@@ -1452,7 +1481,7 @@ const Dashboard = (() => {
       if (!Number.isFinite(add)) { toast("Aguardando cotação automática. Você também pode adicionar na moeda original da meta."); return; }
       const scale = 10 ** curFrac(current.currency);
       current.saved = Math.round((Number(current.saved || 0) + add) * scale) / scale;
-      saveCur();
+      if (!saveCur()) return;
       renderMetas();
       if (current.saved >= current.target - 0.004) toast("🎉 Parabéns! Meta \"" + current.name + "\" alcançada!");
       else toast(`${fmtMoney(n, dc)} adicionados à meta ✔`);
@@ -1463,6 +1492,7 @@ const Dashboard = (() => {
   function openLimitModal(id) {
     editingLimitId = id;
     const L = id ? ds.limits.find((x) => x.id === id) : null;
+    initialLimit = JSON.stringify(L);
     const v = L ? versionFor(L, refMonth()) : null; // valores vigentes no mês em vista
     $("#modal-limit-title").textContent = L ? "Editar limite" : "Novo limite";
     $("#limit-name").value = L ? L.name : "";
@@ -1490,6 +1520,11 @@ const Dashboard = (() => {
   }
 
   function saveLimitModal() {
+    if (!refreshImportTarget()) return;
+    if (editingLimitId && initialLimit !== JSON.stringify(ds.limits.find(limit => limit.id === editingLimitId))) {
+      toast("Este limite mudou. Abra o limite novamente para conferir os valores.");
+      return;
+    }
     const dc = limitEditCurrency;
     const amount = moneyInputValue($("#limit-amount"), dc);
     if (!Number.isFinite(amount) || amount <= 0) { toast("Informe o valor do limite 💰"); $("#limit-amount").focus(); return; }
@@ -1531,7 +1566,7 @@ const Dashboard = (() => {
       });
       message = "Limite criado ✔";
     }
-    saveCur();
+    if (!saveCur()) return;
     $("#modal-limit").classList.add("hidden");
     editingLimitId = null;
     renderAll();
@@ -1654,6 +1689,11 @@ const Dashboard = (() => {
     return t.advance?.scheduledDate || t.date;
   }
 
+  function billVersion(t) {
+    return JSON.stringify([ds.id, t.id, t.desc, t.account, t.amount, t.currency, t.category,
+      t.installment, billDueDate(t), resolvedBillMonth(t), t.paymentStatus, t.paidOn]);
+  }
+
   function billRow(t, today, confirming = false) {
     const pending = isPendingBill(t);
     const empty = t.paymentStatus === "empty";
@@ -1673,7 +1713,8 @@ const Dashboard = (() => {
       fmtDate(invoice.startDate).slice(0,5) + " a " + fmtDate(invoice.closingDate).slice(0,5) : "";
     const amount = invoice ? Object.entries(t.amounts).filter(([,v]) => v).map(([c,v]) =>
       c === "BRL" ? fmtBRL(v) : fmtTxAmount({amount:v, currency:c})).join(" / ") || fmtBRL(0) : fmtTxAmount(t);
-    const invoiceData = invoice ? ` data-invoice-month="${invoice.month}" data-invoice-version="${escapeHtml(t.version)}" data-folder="${escapeHtml(ds.id)}"` : "";
+    const invoiceData = invoice ? ` data-invoice-month="${invoice.month}" data-invoice-version="${escapeHtml(t.version)}" data-folder="${escapeHtml(ds.id)}"`
+      : ` data-bill-version="${escapeHtml(billVersion(t))}"`;
     return `<div class="bill-row ${pending ? "bill-open" : empty ? "bill-current" : "bill-settled"}" data-id="${escapeHtml(t.id)}"${invoiceData}${pending ? ' title="Dois cliques ou dois toques para marcar como paga"' : ""}>
       <time class="bill-date" datetime="${date}" title="${when}" aria-label="${when}"><b>${day}</b><span>${monthLabel}</span></time>
       <div class="bill-title"><strong>${escapeHtml(t.desc)}</strong>${detail ? `<small>${escapeHtml(detail)}</small>` : ""}${period ? `<small>${escapeHtml(period)}</small>` : ""}</div>
@@ -1752,7 +1793,7 @@ const Dashboard = (() => {
 
   function changeAgendaBill(row, action) {
     if (!row.dataset.invoiceMonth) {
-      changeBill(row.dataset.id, action, "agenda");
+      changeBill(row.dataset.id, action, "agenda", row.dataset.billVersion);
       return;
     }
     if (row.dataset.folder !== ds?.id || !refreshImportTarget()) return;
@@ -1773,24 +1814,34 @@ const Dashboard = (() => {
     } else {
       delete ds.c6InvoicePayments[month];
     }
-    finishBillChange(bill.id, action, "agenda");
+    if (!finishBillChange(bill.id, action, "agenda")) return;
     toast(action === "pay" ? "Fatura C6 marcada como paga." : "Fatura C6 reaberta.");
   }
 
-  function changeBill(id, action, source) {
+  function changeBill(id, action, source, shownVersion) {
+    if (!ds) return;
+    if (shownVersion == null) {
+      const shown = ds.transactions.find(tx => tx.id === id);
+      if (!shown) return;
+      shownVersion = billVersion(shown);
+    }
     if (!refreshImportTarget()) return;
     const t = ds.transactions.find(tx => tx.id === id);
     if (!t) { toast("Esta conta não está mais na pasta."); return; }
     const previous = {pay:"pending", reopen:"paid"};
     if (groupedC6Ids.has(id) || t.type !== "despesa" || !Object.hasOwn(previous, action) || previous[action] !== t.paymentStatus) return;
+    if (billVersion(t) !== shownVersion) {
+      toast("A conta mudou. Confira os dados atualizados antes de confirmar.");
+      return;
+    }
     t.paymentStatus = action === "pay" ? "paid" : "pending";
     if (action === "pay") t.paidOn = todayISO(); else delete t.paidOn;
-    finishBillChange(id, action, source);
+    if (!finishBillChange(id, action, source)) return;
     toast(action === "pay" ? "Conta paga. Despesa contabilizada." : "Conta em aberto. O valor só entra nas despesas após o pagamento.");
   }
 
   function finishBillChange(id, action, source) {
-    saveCur();
+    if (!saveCur()) return false;
     clearTimeout(billConfirmations.get(id)?.timer);
     billConfirmations.delete(id);
     if (action === "pay" && source) {
@@ -1805,6 +1856,7 @@ const Dashboard = (() => {
       const selector = source === "agenda" ? "#dash-bills .bill-row" : "#tx-tbody tr";
       $$(selector).find(row => row.dataset.id === id)?.classList.add("bill-just-paid");
     }
+    return true;
   }
 
   function installmentOrigins(transactions) {
@@ -1960,7 +2012,7 @@ const Dashboard = (() => {
         (series ? '<b' + (t.installment ? ' class="ledger-installment"' : '') + '>' + escapeHtml(series) + '</b>' : '') + '</small>';
       const title = `<span class="tx-desc-text">${escapeHtml(t.desc) || '<span class="tx-desc-empty">Sem descrição</span>'}${t.creditKind === "card_payment" ? '<small class="hint">Pg recebido</small>' : ""}${t.cashback ? `<small class="hint cashback-info">Cashback: ${escapeHtml(String(t.cashback.amount))} ${escapeHtml(t.cashback.currency)} · informativo</small>` : ""}</span>`;
       return `
-      ${dayHeading}<tr data-id="${escapeHtml(t.id)}" class="${sel ? "tx-selected" : ""}${paid ? " bill-settled" : ""}${dateNote ? " ledger-date-note" : ""}">
+      ${dayHeading}<tr data-id="${escapeHtml(t.id)}" class="${sel ? "tx-selected" : ""}${paid ? " bill-settled" : ""}${dateNote ? " ledger-date-note" : ""}"${paid || pendingIndividualBill(t) ? ` data-bill-version="${escapeHtml(billVersion(t))}"` : ""}>
         <td class="tx-check-col"><input type="checkbox" class="tx-sel" aria-label="Selecionar ${escapeHtml(t.desc)}" data-id="${escapeHtml(t.id)}" ${sel ? "checked" : ""}></td>
         <td style="white-space:nowrap">${transactionDateCell(t, date, purchaseDate)}</td>
         <td><span class="tx-desc-cell">${catAvatar(t.category)}<span class="ledger-name">${title}${meta}
@@ -2042,6 +2094,7 @@ const Dashboard = (() => {
   }
 
   function saveBulkEdit() {
+    if (!canWriteCurrent() || !selectedTx.size) return;
     // Remapeamento de categoria por grupo: { categoria atual → destino }
     let catMap = null;
     if ($("#bulk-cat-on").checked) {
@@ -2059,18 +2112,27 @@ const Dashboard = (() => {
 
     if (!catMap && !Object.keys(common).length) { toast("Marque ao menos um campo para alterar ✎"); return; }
 
+    const {account, ...fields} = common;
     let n = 0;
     ds.transactions.forEach((t) => {
       if (!selectedTx.has(t.id)) return;
       if (catMap && catMap[t.category] && t.category !== catMap[t.category]) {
         t.category = catMap[t.category]; t.categoryEdited = true;
       }
-      Object.assign(t, common);
+      if (account !== undefined) {
+        const current = t.account === "C6" && t.c6Section === "transfer" ? C6_CHECKING : t.account;
+        if (account !== current) {
+          delete t.c6Section;
+          delete t.creditKind;
+          Object.assign(t, InstallmentSchedule.c6AccountFields(account, account === "C6" ? "card" : undefined));
+        }
+      }
+      Object.assign(t, fields);
       n++;
     });
     $("#modal-bulk-edit").classList.add("hidden");
     selectedTx.clear();
-    saveCur();
+    if (!saveCur()) return;
     renderAll();
     toast(`${n} transaç${n === 1 ? "ão atualizada" : "ões atualizadas"} ✔`);
   }
@@ -2109,7 +2171,7 @@ const Dashboard = (() => {
   function removeTxs(ids, msg) {
     const set = new Set(ids);
     ds.transactions = ds.transactions.filter((t) => !set.has(t.id));
-    saveCur();
+    if (!saveCur()) return;
     renderAll();
     toast(msg);
   }
@@ -2128,8 +2190,10 @@ const Dashboard = (() => {
       return;
     }
 
-    askConfirm("Excluir transação?", `"${tx.desc}" de ${fmtTxAmount(tx)} será removida.`, () =>
-      removeTxs([tx.id], "Transação excluída."));
+    askConfirm("Excluir transação?", `"${tx.desc}" de ${fmtTxAmount(tx)} será removida.`, () => {
+      if (!canWriteCurrent() || !ds.transactions.includes(tx)) return;
+      removeTxs([tx.id], "Transação excluída.");
+    });
   }
 
   function pendingSeriesTx(pending) {
@@ -2166,7 +2230,21 @@ const Dashboard = (() => {
     });
   }
   function advanceCandidates(tx,date) {
-    return parcSiblings(tx).filter(t=>!t.advance && t.date>date && installmentIdx(t)>=installmentIdx(tx)).sort((a,b)=>installmentIdx(a)-installmentIdx(b));
+    // No cartão C6 a baixa fica na fatura, sem paidOn em cada parcela.
+    const settled = new Set();
+    if (ds.c6InvoicePayments) {
+      const today = todayISO();
+      for (const invoice of InstallmentSchedule.c6Invoices(ds.transactions)) {
+        if (ds.c6InvoicePayments[invoice.month] && invoiceBill(invoice,today)?.paymentStatus === "paid") {
+          for (const id of invoice.transactionIds) settled.add(id);
+        }
+      }
+    }
+    return parcSiblings(tx).filter(t=>!settled.has(t.id) && !t.advance && t.paymentStatus!=="paid" && !isValidISODate(t.paidOn) &&
+      t.date>date && installmentIdx(t)>=installmentIdx(tx)).sort((a,b)=>installmentIdx(a)-installmentIdx(b));
+  }
+  function advanceVersion(tx) {
+    return JSON.stringify(advanceCandidates(tx, "").map(t=>[t.id,t.installment,t.date,t.amount,t.currency,t.paymentStatus]));
   }
   function updateAdvance() {
     const tx=pendingSeriesTx(pendingAdvance), date=$("#advance-date").value;
@@ -2178,25 +2256,40 @@ const Dashboard = (() => {
     input.disabled=$("#advance-all").checked;
     const valid=Number.isInteger(count)&&count>0&&count<=list.length;
     $("#btn-advance-save").disabled=!valid;
-    $("#advance-summary").textContent=valid ? count+" parcela(s), total "+fmtTxAmount({...tx,amount:list.slice(0,count).reduce((n,t)=>n+t.amount,0)})+". Serão movidas para a data do pagamento, sem duplicar despesas." : "Escolha uma data anterior às parcelas e uma quantidade disponível.";
+    const totals=new Map();
+    if(valid)for(const t of list.slice(0,count)){
+      const currency=normCur(t.currency);
+      totals.set(currency,(totals.get(currency)||0)+Number(t.amount));
+    }
+    const summary=Array.from(totals,([currency,amount])=>fmtTxAmount({currency,amount})).join(" / ");
+    $("#advance-summary").textContent=valid ? count+" parcela(s), total "+summary+". Serão movidas para a data do pagamento, sem duplicar despesas." : "Escolha uma data anterior às parcelas e uma quantidade disponível.";
   }
   function openAdvance(id) {
     const tx=ds.transactions.find(t=>t.id===id);if(!tx)return;
     pendingAdvance={id,folder:ds.id,owner:typeof Cloud!=="undefined"?Cloud.getSyncState().owner:null};
+    pendingAdvance.version=advanceVersion(tx);
     $("#advance-description").textContent=tx.desc+" · a partir da parcela "+tx.installment;
     $("#advance-date").value=todayISO();$("#advance-count").value="1";$("#advance-all").checked=false;
     updateAdvance();$("#modal-advance").classList.remove("hidden");
   }
   function saveAdvance() {
-    const tx=pendingSeriesTx(pendingAdvance),date=$("#advance-date").value;if(!tx||!isValidISODate(date))return;
+    if (!pendingSeriesTx(pendingAdvance) || !refreshImportTarget()) return;
+    const tx=pendingSeriesTx(pendingAdvance),date=$("#advance-date").value;
+    if (!tx || advanceVersion(tx) !== pendingAdvance.version) {
+      pendingAdvance=null;
+      $("#modal-advance").classList.add("hidden");
+      toast("As parcelas mudaram. Confira a série e abra o adiantamento novamente.");
+      return;
+    }
+    if (!isValidISODate(date)) return;
     const list=advanceCandidates(tx,date),count=$("#advance-all").checked?list.length:Number($("#advance-count").value);
     if(!Number.isInteger(count)||count<1||count>list.length)return;
     list.slice(0,count).forEach(t=>{
       t.advance={scheduledDate:t.date,paidDate:date};t.date=date;delete t.dateEstimated;delete t.dateEstimate;
       if(t.paymentStatus){t.paymentStatus="paid";t.paidOn=date;}
-      else if(t.paidOn)t.paidOn=date;
     });
-    saveCur();renderAll();pendingAdvance=null;$("#modal-advance").classList.add("hidden");toast(count+" parcela(s) adiantada(s).");
+    if (!saveCur()) return;
+    renderAll();pendingAdvance=null;$("#modal-advance").classList.add("hidden");toast(count+" parcela(s) adiantada(s).");
   }
 
   /* ---------- Modal de transação ---------- */
@@ -2226,6 +2319,12 @@ const Dashboard = (() => {
     setMoneyMaskCurrency($("#tx-amount"), code);
   }
 
+  // Baixa e categoria já preservam alterações independentes. Os demais
+  // campos do formulário não podem substituir edições concorrentes.
+  function txFormFields(tx) {
+    return JSON.stringify([tx.amount, tx.currency, tx.date, tx.type, tx.desc, tx.account,
+      tx.c6Section, tx.fixed, tx.groupId, tx.installment]);
+  }
   // opts (opcional, só para nova transação): { category, type, desc, title }
   // usado pelos atalhos de "Adicionar gasto/pagamento" nas metas de amigo.
   function openTxModal(txId, opts) {
@@ -2238,6 +2337,7 @@ const Dashboard = (() => {
     if (isEdit && !tx) return;
     txCategoryChosen = !!opts.category && ds.categories.some(c => c.name === opts.category);
     txInitialCategory = tx?.category || "";
+    txInitialFields = tx ? txFormFields(tx) : null;
     txCategoryHistory = isEdit ? null : TransactionCategories.buildHistory(ds.transactions);
     receiptRead = null;
     txModalRevision++;
@@ -2415,7 +2515,7 @@ const Dashboard = (() => {
 
   function saveTxModal(approvedReceipt) {
     if (!ds || $("#modal-tx").classList.contains("hidden")) return;
-    if (editingId && !refreshImportTarget()) return;
+    if ((editingId || !receiptRead) && !refreshImportTarget()) return;
     const currency = normCur($("#tx-currency").value);
     const amount = moneyInputValue($("#tx-amount"), currency);
     if (!Number.isFinite(amount) || amount <= 0) { toast("Informe um valor válido 💰"); $("#tx-amount").focus(); return; }
@@ -2467,11 +2567,20 @@ const Dashboard = (() => {
       let y = y0, m = m0 + i;
       y += Math.floor((m - 1) / 12); m = ((m - 1) % 12) + 1;
       const day = Math.min(d0, daysInMonth(y, m));
-      return `${y}-${String(m).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+      return `${String(y).padStart(4, "0")}-${String(m).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
     };
 
+    if (parts && !isValidISODate(monthlyDate(parts.length - 1))) {
+      toast("Escolha uma data que permita criar todas as parcelas.");
+      return;
+    }
     const edited = editingId ? ds.transactions.find(t => t.id === editingId) : null;
     if (editingId && !edited) { toast("Esta transação não está mais disponível. Abra a lista novamente."); return; }
+    if (edited && (txInitialFields !== txFormFields(edited) ||
+        (txCategoryChosen || category !== txInitialCategory) && edited.category !== txInitialCategory && category !== edited.category)) {
+      toast("Esta transação mudou. Abra a edição novamente para conferir os dados.");
+      return;
+    }
     if (edited && !txCategoryChosen && category === txInitialCategory) category = edited.category;
     // Imported transfers retain the statement account for matching on a later import.
     const previousSelection = edited?.account === "C6" && edited.c6Section === "transfer" ? C6_CHECKING : edited?.account;
@@ -2599,7 +2708,7 @@ const Dashboard = (() => {
         Object.assign(anchor,{repeatThrough:anchor.repeatMonth,repeatKey:uid(),repeatMonthlyDay:Number(date.slice(8))});
       }
     }
-    saveCur();
+    if (!saveCur()) return;
     $("#modal-tx").classList.add("hidden");
     if (!editingId) { try { localStorage.setItem("fyg:entry-currency:" + ds.id, currency); } catch { /* preferência opcional */ } }
     editingId = null;
@@ -2758,7 +2867,7 @@ const Dashboard = (() => {
         Rates.refresh(); toast("Buscando a cotação mais recente… 🌐"); return;
       }
       const item = ev.target.closest("[data-cur]");
-      if (!item) return;
+      if (!item || !refreshImportTarget()) return;
       const previousCurrency = ds.displayCurrency;
       ds.displayCurrency = normDisplayCur(item.dataset.cur);
       try { Store.saveDataset(ds); } // preferência: não empilha no "Desfazer"
@@ -2925,7 +3034,7 @@ const Dashboard = (() => {
       const tr = ev.target.closest("tr[data-id]");
       if (!tr) return;
       const billAction = ev.target.closest("[data-bill-action]")?.dataset.billAction;
-      if (billAction) { changeBill(tr.dataset.id, billAction, "transactions"); return; }
+      if (billAction) { changeBill(tr.dataset.id, billAction, "transactions", tr.dataset.billVersion); return; }
       const action = ev.target.closest("[data-action]")?.dataset.action;
       const menu = ev.target.closest(".ledger-more");
       if (action && menu) menu.open = false;
@@ -2984,10 +3093,11 @@ const Dashboard = (() => {
       const ids = [...selectedTx];
       if (!ids.length) return;
       askConfirm("Excluir selecionadas?", `${ids.length} transaç${ids.length === 1 ? "ão selecionada será removida" : "ões selecionadas serão removidas"}. Você poderá usar Desfazer enquanto esta pasta estiver aberta.`, () => {
+        if (!canWriteCurrent() || ids.some(id => !selectedTx.has(id))) return;
         const set = new Set(ids);
         ds.transactions = ds.transactions.filter((t) => !set.has(t.id));
         selectedTx.clear();
-        saveCur();
+        if (!saveCur()) return;
         renderAll();
         toast(`${ids.length} transaç${ids.length === 1 ? "ão excluída" : "ões excluídas"}.`);
       });
@@ -3008,9 +3118,11 @@ const Dashboard = (() => {
 
     // Renomear pasta pelo painel
     const renameDs = () => {
+      const original = ds;
       askName("Renomear pasta", ds.name, (name) => {
+        if (!canWriteCurrent() || ds !== original) return;
         ds.name = name;
-        saveCur();
+        if (!saveCur()) return;
         $("#ds-name").textContent = name;
         toast("Pasta renomeada ✔");
       });
@@ -3100,8 +3212,9 @@ const Dashboard = (() => {
         else if (action === "edit-meta") openMetaModal(m.id);
         else if (action === "delete-meta") {
           askConfirm("Excluir meta?", `A meta "${m.name}" será removida. Suas transações não são afetadas.`, () => {
+            if (!canWriteCurrent() || !ds.metas.includes(m)) return;
             ds.metas = ds.metas.filter((x) => x.id !== m.id);
-            saveCur();
+            if (!saveCur()) return;
             renderMetas();
             toast("Meta excluída.");
           });
@@ -3116,8 +3229,9 @@ const Dashboard = (() => {
       else if (action === "delete-limit") {
         const L = ds.limits.find((x) => x.id === card.dataset.id);
         askConfirm("Excluir limite?", `O limite "${L?.name}" será removido. As transações não são afetadas.`, () => {
+          if (!canWriteCurrent() || !ds.limits.includes(L)) return;
           ds.limits = ds.limits.filter((x) => x.id !== card.dataset.id);
-          saveCur();
+          if (!saveCur()) return;
           renderAll();
           toast("Limite excluído.");
         });
@@ -3172,7 +3286,7 @@ const Dashboard = (() => {
       });
       n++;
     });
-    if (n) { saveCur(); renderAll(); }
+    if (n) { if (!saveCur()) return 0; renderAll(); }
     return n;
   }
 
@@ -3219,10 +3333,10 @@ const Dashboard = (() => {
   }
 
   function refreshImportTarget() {
-    if (!ds) return false;
+    if (!ds || (typeof Cloud !== "undefined" && Cloud.ownsFolder && !Cloud.ownsFolder(ds.id))) return false;
     const current = Store.loadDataset(ds.id);
-    if (!current) { toast("A pasta não está disponível. Abra uma pasta válida antes de importar."); return false; }
-    if (JSON.stringify(current) !== JSON.stringify(ds)) {
+    if (!current) { toast("A pasta não está disponível. Abra uma pasta válida antes de salvar."); return false; }
+    if (Store.datasetChanged(ds) || JSON.stringify(current) !== JSON.stringify(ds)) {
       ds = current;
       selectedTx.clear();
       undoStack.length = 0;
@@ -3301,7 +3415,7 @@ const Dashboard = (() => {
       });
       n++;
     });
-    if (n) { saveCur(); renderAll(); }
+    if (n) { if (!saveCur()) return 0; renderAll(); }
     return n;
   }
 

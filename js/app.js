@@ -320,6 +320,9 @@ function toast(msg) {
 }
 
 /* ---------- Armazenamento (localStorage) ---------- */
+// Guarde a versão efetivamente lida, antes da normalização ou de edições em
+// memória. Duas abas podem salvar conteúdos diferentes no mesmo milissegundo.
+const storedVersions = new WeakMap();
 const Store = {
   loadIndex(includeId) {
     let raw = [];
@@ -348,14 +351,25 @@ const Store = {
     this._commit([{ key: "fyg:index", value: JSON.stringify(idx) }]);
   },
   loadDataset(id) {
-    try { return normalizeStoredDataset(this._rawDataset(id)); }
+    try {
+      const raw = this._rawDataset(id);
+      const ds = normalizeStoredDataset(raw);
+      if (ds) storedVersions.set(ds, storedVersions.get(raw));
+      return ds;
+    }
     catch { return null; }
+  },
+  datasetChanged(ds) {
+    try { return storedVersions.has(ds) && storedVersions.get(ds) !== localStorage.getItem("fyg:ds:" + ds.id); }
+    catch { return true; }
   },
   _rawDataset(id) {
     if (typeof id !== "string" || !RE_SAFE_ID.test(id)) return null;
     try {
-      const raw = JSON.parse(localStorage.getItem("fyg:ds:" + id));
+      const text = localStorage.getItem("fyg:ds:" + id);
+      const raw = JSON.parse(text);
       if (!raw || raw.id !== id) return null;
+      storedVersions.set(raw, text);
       return raw;
     }
     catch { return null; }
@@ -414,7 +428,10 @@ const Store = {
     const changes = saved.map((ds) => ({ key: "fyg:ds:" + ds.id, value: JSON.stringify(ds) }));
     changes.push({ key: "fyg:index", value: JSON.stringify(idx) });
     this._commit(changes);
-    saved.forEach((ds, i) => { datasets[i].updatedAt = ds.updatedAt; });
+    saved.forEach((ds, i) => {
+      datasets[i].updatedAt = ds.updatedAt;
+      storedVersions.set(datasets[i], changes[i].value);
+    });
     if (opts?.origin !== "remote") {
       const ids = saved.map(ds => ds.id);
       this._notify(ids, ids.filter(id => !previousIds.has(id)));
@@ -1381,9 +1398,15 @@ document.addEventListener("DOMContentLoaded", () => {
     if (action === "rename") { ev.stopPropagation(); startRenameFolder(card, id); return; }
     if (action === "delete") {
       ev.stopPropagation();
-      const entry = accountFolderIndex().find((x) => x.id === id);
-      askConfirm("Excluir pasta?", `A pasta "${entry?.name}" e todas as suas transações serão apagadas. Essa ação não pode ser desfeita.`, () => {
+      const original = Store._rawDataset(id);
+      if (!original) { renderFolders(); return; }
+      askConfirm("Excluir pasta?", `A pasta "${original.name}" e todas as suas transações serão apagadas. Essa ação não pode ser desfeita.`, () => {
         if (!Cloud.ownsFolder(id)) return;
+        if (Store.datasetChanged(original)) {
+          renderFolders();
+          toast("A pasta mudou. Confira os lançamentos antes de confirmar a exclusão novamente.");
+          return;
+        }
         Store.deleteDataset(id);
         renderFolders();
         toast("Pasta excluída.");
