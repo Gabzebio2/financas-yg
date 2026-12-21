@@ -6,7 +6,7 @@ declare
   folder_id text := 'fixture_' || gen_random_uuid();
   manifest jsonb;
 begin
-  insert into auth.users(id) values(owner_id);
+  insert into auth.users(id,email_confirmed_at) values(owner_id,now());
   insert into public.pastas(id,user_id,data) values(folder_id,owner_id,jsonb_build_object('id',folder_id,'name','Teste isolado','transactions','[]'::jsonb));
   select jsonb_agg(jsonb_build_object('mediaType','application/pdf','bytes',42,'sha256',repeat('a',64),'label','Sintético','documentId','original',
          'context',jsonb_build_object('pageStart',n,'pageEnd',n,'totalPages',2,'documentAuto',true)) order by n)

@@ -1,5 +1,6 @@
 import {checkC6Subtotals} from './c6-subtotals.mjs';
 import {planDocumentImport} from './document-plan.mjs';
+import {planPhotoStatement} from './photo-statement.mjs';
 import * as categoryModule from '../../../js/transaction-categories.js';
 const transactionCategories = categoryModule.default || globalThis.TransactionCategories;
 export const BUCKET='receipt-documents';
@@ -256,6 +257,64 @@ export function createBackend({url,serviceKey,publicKey,fetcher=fetch}){
    await rpc('receipt_retry',{p_user:source.user_id,p_id:job.id});
   }
  }
+ // Reconstruct from the private, completed job and the owner's folder only.
+ // Neither clients nor operator requests supply transactions or a user ID.
+ async function reconcilePhoto(id,mode,expected){
+  if(!uuid(id)||!['preview','apply','auto'].includes(mode))throw Error('invalid_request');
+  const path='/rest/v1/receipt_jobs?id=eq.'+id+'&expires_at=gt.'+encodeURIComponent(new Date().toISOString())+
+   '&select=id,user_id,folder_id,status,total_pages,photo_notice,document_auto,extra_rows,categories,committed_at';
+  const [j]=await admin(path);
+  if(!j||j.id!==id||!uuid(j.user_id)||!j.folder_id)return {state:'missing'};
+  if(j.status==='committed')return {state:'already_committed'};
+  const notice=j.photo_notice;
+  if(j.status!=='ready'||j.total_pages<2||j.document_auto||j.committed_at||j.extra_rows?.length!==0||
+     !notice?.pending?.length||notice.items?.length!==0||notice.duplicates!==0||notice.excluded!==0||'problem' in notice)
+     return {state:'ineligible'};
+  const ps=await pages(id);
+  if(ps.length!==j.total_pages||ps.some(p=>p.job_id!==id||!p.uploaded||!/^[0-9a-f]{64}$/.test(p.sha256)))return {state:'pages'};
+  const folders=await admin('/rest/v1/pastas?user_id=eq.'+j.user_id+'&id=eq.'+encodeURIComponent(j.folder_id)+
+    '&select=updated_at,transactions:data->transactions');
+  const folder=folders[0];
+  if(folders.length!==1||!folder.updated_at||!Array.isArray(folder.transactions))return {state:'folder'};
+  const plan=planPhotoStatement({pages:ps,existing:folder.transactions,categories:j.categories});
+  if(plan.reason)return {state:plan.reason};
+  if(plan.rows+plan.fragments!==notice.pending.length)return {state:'coverage'};
+  const txs=plan.transactions.length?cleanTransactions(plan.transactions):[];
+  const encode=value=>new TextEncoder().encode(JSON.stringify(value));
+  const frequencies=new Map();
+  for(const [i,tx] of txs.entries()){
+   const source=plan.sources[i];
+   if(!source)continue;
+   const row=await digest(encode([tx.date,tx.type,tx.currency,tx.amount,tx.desc.trim().toLowerCase(),tx.referenceId||'',tx.installment||'']));
+   const key=source.hash+row,occurrence=(frequencies.get(key)||0)+1;
+   frequencies.set(key,occurrence);
+   tx.photoSource={hash:source.hash,row,occurrence};
+  }
+  const args={p_user:j.user_id,p_id:id,p_version:folder.updated_at,p_txs:txs,p_matched:plan.matched,
+    p_rows:plan.rows,p_fragments:plan.fragments};
+  const printed=plan.sources.filter(Boolean).length;
+  const counts={rows:plan.rows,fragments:plan.fragments,expenses:plan.expenses,subtotals:plan.subtotals,
+   matched:plan.matched.length,rounding:plan.rounding,anchors:plan.anchors,printed,adjacent:txs.length-printed};
+  if(mode!=='auto'){
+   const snapshot=await digest(encode(args));
+   if(mode==='preview')return {state:'preview',...counts,snapshot};
+   if(expected!==snapshot)return {state:'changed'};
+  }
+  const committed=await rpc('receipt_finish_photo_statement',args);
+  const [saved]=await admin(path);
+  if(committed!=='committed'||saved?.status!=='committed'||saved.photo_notice?.fragments!==plan.fragments||
+     saved.photo_notice?.duplicates!==counts.matched||saved.photo_notice?.pending?.length!==0||
+     saved.photo_notice?.items?.length!==txs.length)return {state:'changed'};
+  return {state:'committed',...counts};
+ }
+ async function finishRead(p,result){
+  const accepted=await rpc('receipt_finish',{p_job:p.job_id,p_index:p.page_index,p_lease:p.lease_token,p_result:result});
+  if(accepted===true&&p.context?.photoAuto===true&&p.context.totalPages>1&&result.reviewMode==='compared'&&
+    Array.isArray(result.photoPlan?.entries)&&result.photoPlan.entries.some(e=>!e?.tx)){
+   await reconcilePhoto(p.job_id,'auto').catch(()=>console.warn('receipt_statement_unavailable'));
+  }
+  return accepted;
+ }
  async function work(){
   // A cleanup outage must not stop reading; the next cron run retries deletion.
   await cleanup().catch(()=>console.warn('receipt_cleanup_retry'));
@@ -295,7 +354,7 @@ export function createBackend({url,serviceKey,publicKey,fetcher=fetch}){
     if(p.audit_retries===1 && p.context?.photoAuto===true && p.first_result?.reviewMode==='compared' &&
        Array.isArray(p.first_result.photoPlan?.entries) && !corroborates(p.first_result,result))result=p.first_result;
     await applyPhotoHistory(p,result,task.categories);
-    const accepted=await rpc('receipt_finish',{p_job:p.job_id,p_index:p.page_index,p_lease:p.lease_token,p_result:result});
+    const accepted=await finishRead(p,result);
     if(accepted===true && result.provider==='openai' && result!==p.first_result &&
        ['automatic','compared'].includes(result.reviewMode)){
       await recoverBlockedPhotos(p.job_id).catch(()=>console.warn('receipt_recovery_unavailable'));
@@ -309,7 +368,7 @@ export function createBackend({url,serviceKey,publicKey,fetcher=fetch}){
    if((p.attempts===2 || error==='page_too_dense') && p.audit_retries===1 && p.context?.photoAuto===true &&
       p.first_result?.reviewMode==='compared' && Array.isArray(p.first_result.photoPlan?.entries) &&
       ['tempo_ia','resposta_incompleta','leitura_indisponivel','page_too_dense'].includes(error)){
-     await rpc('receipt_finish',{p_job:p.job_id,p_index:p.page_index,p_lease:p.lease_token,p_result:p.first_result});
+     await finishRead(p,p.first_result);
    }else{
      await rpc('receipt_finish',{p_job:p.job_id,p_index:p.page_index,p_lease:p.lease_token,p_error:error});
    }
@@ -382,5 +441,5 @@ export function createBackend({url,serviceKey,publicKey,fetcher=fetch}){
   }
   throw Error('invalid_action');
  }
- return {authenticate,userAction,workerToken,work,wake,cleanup};
+ return {authenticate,userAction,workerToken,work,wake,cleanup,reconcilePhoto};
 }

@@ -13,6 +13,15 @@ Deno.serve(async req=>{
  if(!req.headers.get('authorization')?.startsWith('Bearer ')&&!req.headers.has('x-receipt-wake'))return reply({error:'login_required'},401);
  try{
   const body=await readJobRequest(req);
+  if(body.action==='preview-photo-statement'||body.action==='reconcile-photo-statement'){
+   const preview=body.action==='preview-photo-statement';
+   if(typeof body.id!=='string'||!/^[a-f0-9-]{36}$/.test(body.id)||
+      !preview&&(typeof body.snapshot!=='string'||!/^[a-f0-9]{64}$/.test(body.snapshot)))return reply({error:'invalid_request'},400);
+   const scope=body.action+'.'+body.id+(preview?'':'.'+body.snapshot);
+   const token=await backend.workerToken();
+   if(!token||!await verifyWake(req.headers.get('x-receipt-wake'),token,scope))return reply({error:'unauthorized'},401);
+   return reply(await backend.reconcilePhoto(body.id,preview?'preview':'apply',body.snapshot));
+  }
   if(body.action==='provider-status'){
    const token=await backend.workerToken();
    if(!token||!await verifyWake(req.headers.get('x-receipt-wake'),token,'receipt-provider-status'))return reply({error:'unauthorized'},401);
