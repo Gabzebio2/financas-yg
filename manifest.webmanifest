@@ -1,0 +1,17 @@
+{
+  "id": "/",
+  "name": "Finanças YG",
+  "short_name": "Finanças YG",
+  "lang": "pt-BR",
+  "description": "Acompanhe receitas, despesas e contas a pagar nas suas pastas pessoais e empresariais.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#17161e",
+  "theme_color": "#17161e",
+  "icons": [
+    { "src": "/icons/yg-192.png", "type": "image/png", "sizes": "192x192", "purpose": "any" },
+    { "src": "/icons/yg-512.png", "type": "image/png", "sizes": "512x512", "purpose": "any" },
+    { "src": "/icons/yg-maskable-512.png", "type": "image/png", "sizes": "512x512", "purpose": "maskable" }
+  ]
+}

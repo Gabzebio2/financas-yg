@@ -55,6 +55,14 @@ body.folder-workspace .sb-dash-only, body.folder-workspace .sb-fab { display:fle
 .folder-picker header,.account-heading { display:flex; align-items:center; gap:12px; }
 .folder-picker header { justify-content:space-between; margin-bottom:10px; }
 .folder-picker h2 { margin:0; }
+#install-help header { justify-content:flex-start; }
+#install-help h2 { font-size:18px; line-height:1.25; }
+#install-help form { margin-left:auto; }
+#install-help .btn-icon { width:40px; height:40px; font-size:23px; }
+#install-help p { margin:16px 0 0; }
+#install-help .hint { color:var(--text-soft); font-size:13px; }
+#install-now { width:100%; min-height:44px; margin-top:16px; }
+.folder-shortcuts button:has(+ #install-app.hidden) { border-bottom:1px solid var(--border); }
 #document-folders button { display:block; width:100%; text-align:left; border:0; border-top:1px solid var(--border); background:transparent; color:var(--text); padding:14px 4px; cursor:pointer; font:inherit; font-weight:600; }
 .account-heading { margin-bottom:24px; }
 .account-layout { display:grid; grid-template-columns:minmax(0,1.7fr) minmax(235px,1fr); align-items:start; gap:24px; }

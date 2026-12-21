@@ -258,7 +258,47 @@ document.addEventListener("DOMContentLoaded", () => {
   const modals = Array.from(document.querySelectorAll(".modal-backdrop"));
   let stack = [];
   const returnFocus = new Map();
-  const cancelButtons = { "modal-tx": "btn-tx-cancel", "modal-name": "btn-name-cancel", "modal-confirm": "btn-confirm-cancel", "modal-del-parc": "btn-delparc-cancel", "modal-batch": "btn-batch-cancel", "modal-bulk-edit": "btn-bulk-edit-cancel", "modal-meta": "btn-meta-cancel", "modal-limit": "btn-limit-cancel" };
+  const cancelButtons = { "modal-tx": "btn-tx-cancel", "modal-name": "btn-name-cancel", "modal-confirm": "btn-confirm-cancel", "modal-del-parc": "btn-delparc-cancel", "modal-advance": "btn-advance-cancel", "modal-batch": "btn-batch-cancel", "modal-bulk-edit": "btn-bulk-edit-cancel", "modal-meta": "btn-meta-cancel", "modal-limit": "btn-limit-cancel" };
+  function cancelModal(active) {
+    const cancel = document.getElementById(cancelButtons[active.id]);
+    if (cancel) cancel.click(); else active.classList.add("hidden");
+  }
+  // O Voltar do Android usa a navegação interna, sem gravar URLs de login
+  // no histórico. Na tela inicial o sistema volta a controlar a saída.
+  const androidWindow = typeof window.CloseWatcher === "function" &&
+    /Android/i.test(navigator.userAgent) && window.matchMedia("(display-mode: standalone)").matches;
+  let backWatcher = null;
+  function dismissMenus() {
+    const open = Array.from(document.querySelectorAll(".pop-menu, .cat-dropdown")).filter(isVisible);
+    open.forEach(el => el.classList.add("hidden"));
+    if (!createMenu.open) return open.length > 0;
+    createMenu.open = false;
+    createMenu.querySelector("summary").focus();
+    return true;
+  }
+  function syncAndroidBack() {
+    if (!androidWindow) return;
+    if (!stack.length && !createMenu.open && currentScreen() === "screen-home") {
+      backWatcher?.destroy();
+      backWatcher = null;
+      return;
+    }
+    if (backWatcher) return;
+    backWatcher = new window.CloseWatcher();
+    backWatcher.addEventListener("close", () => {
+      backWatcher = null;
+      const active = stack.at(-1);
+      if (active) cancelModal(active);
+      else if (!dismissMenus()) {
+        if (currentScreen() === "screen-import") document.getElementById("btn-import-cancel").click();
+        else if (currentScreen() !== "screen-home") returnToPreviousScreen();
+      }
+      queueMicrotask(syncAndroidBack);
+    });
+  }
+  createMenu.addEventListener("toggle", syncAndroidBack);
+  document.addEventListener("fyg:screen", syncAndroidBack);
+  syncAndroidBack();
   modals.forEach((bd) => {
     const dialog = bd.querySelector(".modal"), title = dialog.querySelector("h3");
     if (!title.id) title.id = `${bd.id}-heading`;
@@ -272,6 +312,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const added = visible.filter(bd => !stack.includes(bd));
     added.forEach(bd => returnFocus.set(bd, document.activeElement));
     stack = stack.filter(bd => visible.includes(bd)).concat(added);
+    syncAndroidBack();
     const active = stack[stack.length - 1];
     document.body.classList.toggle("modal-open", !!active);
     document.querySelectorAll("main, .sidebar, .topbar, .bottomnav").forEach(el => { el.inert = !!active; });
@@ -297,8 +338,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (active) {
       if (ev.key === "Escape") {
         ev.preventDefault(); ev.stopImmediatePropagation();
-        const cancel = document.getElementById(cancelButtons[active.id]);
-        if (cancel) cancel.click(); else active.classList.add("hidden");
+        cancelModal(active);
       } else if (ev.key === "Tab") {
         const items = focusable(active), first = items[0], last = items[items.length - 1];
         if (!first) { ev.preventDefault(); active.querySelector(".modal").focus(); }
@@ -307,7 +347,7 @@ document.addEventListener("DOMContentLoaded", () => {
       }
       return;
     }
-    if (ev.key === "Escape") document.querySelectorAll(".pop-menu, .cat-dropdown").forEach(el => el.classList.add("hidden"));
+    if (ev.key === "Escape" && dismissMenus()) ev.preventDefault();
     if (ev.target.closest('input, select, textarea, [contenteditable="true"]') || ev.ctrlKey || ev.metaKey || ev.altKey) return;
     const inDataset = folderScreens.has(currentScreen());
     if (inDataset && ev.key.toLowerCase() === "n") { ev.preventDefault(); document.querySelector("#btn-add-tx").click(); }

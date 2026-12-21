@@ -21,6 +21,12 @@
 !/fonts/OpenSans-Var.woff2
 !/index.html
 !/privacidade.html
+!/manifest.webmanifest
+!/icons
+!/icons/yg-192.png
+!/icons/yg-512.png
+!/icons/yg-maskable-512.png
+!/js/install.js
 !/js/app.js
 !/js/transaction-categories.js
 !/js/batch.js

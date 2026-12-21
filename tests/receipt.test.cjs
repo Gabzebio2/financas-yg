@@ -314,6 +314,79 @@ test('fechar formulário enquanto IA lê impede que resposta antiga preencha out
   assert.equal(env.filled.length, 0);
 });
 
+function receiptPicker() {
+  const env = browserEnvironment(single(), { proxy: true });
+  const input = env.$('#receipt-input-upload'), modal = env.$('#modal-tx');
+  const batches = [];
+  env.context.Dashboard.getImportTargetId = () => 'folderA';
+  env.context.Cloud.ownsFolder = id => id === 'folderA';
+  env.context.Batch = { openWithFiles: files => batches.push(Array.from(files)) };
+  const open = () => env.$('#btn-receipt-upload').listeners.get('click')();
+  function choose(files) {
+    input.files = files;
+    input.value = 'synthetic';
+    input.listeners.get('change')({ target: input });
+    assert.equal(input.value, '');
+  }
+  return { ...env, input, modal, batches, open, choose };
+}
+
+test('seletor aceita os arquivos uma vez na pasta original e permite escolher de novo após cancelar', () => {
+  const env = receiptPicker();
+  const files = [{ name: 'synthetic.pdf', type: 'application/pdf' }, { name: 'synthetic.csv', type: 'text/csv' }];
+  env.open();
+  env.input.listeners.get('cancel')();
+  env.choose(files);
+  assert.equal(env.batches.length, 0);
+  assert.equal(env.modal.classList.contains('hidden'), false);
+  env.open();
+  env.choose(files);
+  assert.equal(env.modal.classList.contains('hidden'), true);
+  env.modal.classList.remove('hidden');
+  env.choose(files);
+  assert.deepEqual(env.batches, [files]);
+});
+
+test('retorno tardio do seletor não abre lote após troca de conta, pasta ou formulário', () => {
+  for (const change of [
+    env => env.changeOwner('ownerB'),
+    env => { env.changeOwner(null); env.changeOwner('ownerA'); },
+    env => { env.context.Dashboard.getImportTargetId = () => 'folderB'; },
+    env => { env.context.Cloud.ownsFolder = () => false; },
+    env => { env.close(); env.modal.classList.remove('hidden'); },
+    env => env.modal.classList.add('hidden'),
+    env => env.choose([]),
+  ]) {
+    const env = receiptPicker();
+    env.open();
+    change(env);
+    env.choose([{ name: 'synthetic.pdf', type: 'application/pdf' }]);
+    assert.equal(env.batches.length, 0, String(change));
+    assert.equal(env.calls.length, 0);
+  }
+});
+
+test('edição aceita uma foto da pasta original e ignora o retorno de outra conta', async () => {
+  const env = receiptPicker();
+  env.context.Dashboard.isEditingTransaction = () => true;
+  env.context.Image = class { width = 10; height = 10; set src(_) { this.onload(); } };
+  env.context.document.createElement = () => ({
+    getContext: () => ({ fillRect() {}, drawImage() {} }), toDataURL: () => 'data:image/jpeg;base64,YQ==',
+  });
+  const files = [{ name: 'synthetic.jpg', type: 'image/jpeg', size: 1 }];
+  env.open();
+  env.choose(files);
+  await new Promise(setImmediate);
+  assert.equal(env.filled.length, 1);
+  env.open();
+  env.changeOwner('ownerB');
+  env.choose(files);
+  await new Promise(setImmediate);
+  assert.equal(env.calls.length, 1);
+  assert.equal(env.filled.length, 1);
+  assert.equal(env.batches.length, 0);
+});
+
 test('arquivo ausente ou PDF vazio falha antes de enviar', async () => {
   const env = browserEnvironment(single(), { storageFails: true });
   await assert.rejects(env.receipt.prepareFile(null), /imagem/);

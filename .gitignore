@@ -8,6 +8,11 @@
 *.jpeg
 *.webp
 
+# Somente os ícones públicos do Finanças YG
+!/icons/yg-192.png
+!/icons/yg-512.png
+!/icons/yg-maskable-512.png
+
 # Planilhas (as suas planilhas reais de finanças)
 *.xlsx
 *.xls

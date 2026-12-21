@@ -476,11 +476,24 @@ const Receipt = (() => {
         $("#apikey-wrap").classList.add("hidden");
       }
     }).observe(modal, { attributes: true, attributeFilter: ["class"] });
-    $("#btn-receipt-upload").addEventListener("click", () => $("#receipt-input-upload").click());
-    $("#receipt-input-upload").addEventListener("change", (ev) => {
+    // O seletor do aparelho pode devolver arquivos depois de fechar ou trocar a pasta.
+    const upload = $("#receipt-input-upload");
+    let selection = null;
+    $("#btn-receipt-upload").addEventListener("click", () => {
+      const owner = currentOwner(), target = Dashboard.getImportTargetId();
+      if (!owner || !target || modal.classList.contains("hidden")) return;
+      selection = { owner, target, version: requestVersion };
+      upload.click();
+    });
+    upload.addEventListener("cancel", () => { selection = null; });
+    upload.addEventListener("change", (ev) => {
+      const context = selection;
+      selection = null;
       const files = Array.from(ev.target.files || []);
       ev.target.value = "";
-      if (!files.length) return;
+      if (!files.length || !context || modal.classList.contains("hidden") ||
+          context.version !== requestVersion || context.owner !== currentOwner() ||
+          context.target !== Dashboard.getImportTargetId() || !Cloud.ownsFolder(context.target)) return;
       // Na edição, a imagem única preenche o lançamento que está aberto.
       const [file] = files;
       if (files.length === 1 && file.type.startsWith("image/") && Dashboard.isEditingTransaction?.()) {
