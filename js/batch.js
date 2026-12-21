@@ -1,7 +1,5 @@
-/* ===== Finanças YG — importação em lote (fatura/planilha/Excel) =====
-   Lê uma foto de fatura/planilha (via IA no servidor seguro) ou um arquivo
-   Excel (local), extrai TODAS as transações e mostra uma lista para o usuário
-   conferir e dar um OK — que lança tudo de uma vez na categoria escolhida. */
+/* Finanças YG — fotos, vídeos e PDFs seguem para leitura privada depois do
+   preparo local. Planilhas são importadas no navegador. */
 "use strict";
 
 const Batch = (() => {
@@ -33,6 +31,7 @@ const Batch = (() => {
   let documentSeq = 0;
   let committing = false;
   const MAX_FILES = 15, MAX_PARTS = 120;
+  const hasVideo = files => files.some(file => Receipt.isVideo?.(file));
 
   function contextValid(version = generation) {
     return version === generation && (!Dashboard.getImportTargetId || Dashboard.getImportTargetId() === targetId) &&
@@ -170,12 +169,13 @@ const Batch = (() => {
     });
   }
 
-  // Botão "Upload do comprovante": abre a lista e processa os arquivos escolhidos
-  // (fotos, PDFs e/ou Excel) no mesmo fluxo — serve para um gasto só ou para lote.
+  // Entrada comum para os arquivos escolhidos no formulário de lançamento.
   async function openWithFiles(files) {
     open({ title: "Enviar comprovantes" });
     const version = generation;
     const arr = Array.from(files || []);
+    // Reject mixed selections before starting a spreadsheet import or any upload.
+    if (hasVideo(arr)) return runImport(fromPhotos, arr);
     if (arr.length > MAX_FILES) { setStatus(`Selecione até ${MAX_FILES} arquivos por lote. Nenhum arquivo foi lido.`, "err"); return; }
     // A seleção aceita fotos e PDFs juntos. A fila os separa por tipo.
     const aiFiles = arr.filter((f) =>
@@ -183,7 +183,7 @@ const Batch = (() => {
       f.type === "application/pdf" || /\.pdf$/i.test(f.name));
     const excels = arr.filter((f) => /\.(xlsx?|xlsm|csv)$/i.test(f.name));
     arr.filter((f) => !aiFiles.includes(f) && !excels.includes(f)).forEach((f) => coverage.push({ label: f.name, status: "failed", message: "formato não aceito" }));
-    if (!aiFiles.length && !excels.length) { setStatus("Envie uma foto ou PDF (comprovante/fatura) ou um arquivo Excel.", "err"); return; }
+    if (!aiFiles.length && !excels.length) { setStatus("Envie uma foto, um vídeo do extrato, um PDF ou uma planilha.", "err"); return; }
     if (excels.length) await runImport(fromFiles, excels);
     if (version !== generation) return;
     if (aiFiles.length) await runImport(fromPhotos, aiFiles);
@@ -832,19 +832,35 @@ const Batch = (() => {
     setStatus(documentTasks.every(t=>t.result?.reviewMode==='automatic')?'Leitura concluída. Clique em Incluir para salvar.':'Leitura e conferência concluídas. Clique em Incluir para salvar.','ok');
     rebuildDocumentPreview();
   }
-  async function fromDocumentPages(files,version) {
+  async function fromDocumentPages(files,version,video) {
     if(backgroundJobId){setStatus('Conclua a inclusão deste documento antes de enviar outro.','err');return;}
     if(documentTasks.some(t=>!t.result)){setStatus('Conclua a leitura atual antes de anexar mais arquivos.','err');return;}
+    const isCurrent=()=>version===generation && !$("#modal-batch").classList.contains("hidden") &&
+      Dashboard.getImportTargetId()===targetId && (Cloud.getFolderOwner ? Cloud.getFolderOwner() : Cloud.getSyncState().owner)===targetOwner;
+    const videoOptions=video?{isCurrent,onProgress:percent=>{
+      if(isCurrent())setStatus('Preparando vídeo neste aparelho · '+Math.round(percent)+'%. Mantenha o app aberto.');
+    }}:{};
+    if(video){
+      if(!targetOwner||!targetId||!isCurrent()||!Cloud.ownsFolder(targetId)){
+        setStatus("Entre na conta e abra a pasta de destino antes de enviar o vídeo.","err");return;
+      }
+      videoOptions.onProgress(0);
+    }
     const prepared=[];
     try {
       if(files.length>MAX_FILES)throw Error('partes_demais');
       for(const file of files){
         const documentId='document-'+(++documentSeq);
-        for await(const part of Receipt.prepareParts(file,{singlePage:true})){
-          if(!contextValid(version))return;if(documentTasks.length+prepared.length>=MAX_PARTS)throw Error('partes_demais');
-          const label=file.name+' · '+part.label,progress={label,status:'pending',message:'Aguardando leitura'};
+        for await(const part of Receipt.prepareParts(file,{singlePage:true,...videoOptions})){
+          if(!contextValid(version)||video&&!isCurrent())return;
+          if(documentTasks.length+prepared.length>=MAX_PARTS)throw Error('partes_demais');
+          const label=(video?'Vídeo':file.name)+' · '+part.label,progress={label,status:'pending',message:'Aguardando leitura'};
           prepared.push({part,documentId,label,progress});
         }
+      }
+      if(!contextValid(version)||video&&!isCurrent())return;
+      if(video&&!Cloud.ownsFolder(targetId)){
+        setStatus("A pasta não está mais disponível. O vídeo não foi enviado.","err");return;
       }
       const quick=prepared.length<=3&&prepared.every(t=>t.part.mediaType!=='application/pdf');
       prepared.forEach(t=>{t.quick=quick;});
@@ -856,7 +872,7 @@ const Batch = (() => {
           setStatus('Preparando envio privado. Mantenha o app aberto até terminar o envio…');
           const progress=msg=>{if(contextValid(version))setStatus(msg);};
           if(images.length){
-            await ReceiptJobs.submit(images,[],progress,{photoAuto:true,category:presetCat});
+            await ReceiptJobs.submit(images,[],progress,{photoAuto:true,category:presetCat,...(video?{isCurrent}:{})});
             imagesSent=true;
           }
           if(!contextValid(version))return;
@@ -878,7 +894,14 @@ const Batch = (() => {
   }
 
   async function fromPhotos(files, version = generation) {
-    if (Receipt.documentReaderVersion === 2) return fromDocumentPages(files, version);
+    const video = hasVideo(files);
+    if (video && (files.length !== 1 || rows.length || documentTasks.length)) {
+      setStatus("Envie um vídeo por vez, separado dos outros arquivos. Nenhum arquivo novo foi enviado.", "err");return;
+    }
+    if (video && (Receipt.documentReaderVersion !== 2 || typeof ReceiptJobs === "undefined")) {
+      setStatus("Recarregue o app para habilitar a leitura privada do vídeo.", "err");return;
+    }
+    if (Receipt.documentReaderVersion === 2) return fromDocumentPages(files, version, video);
     const preflightFailure = (message) => {
       coverage.push(...Array.from(files, (f) => ({ label: f.name || "Imagem", status: "failed", message: "não lido: " + message })));
       setStatus(message, "err"); renderPreview();
@@ -1133,17 +1156,25 @@ const Batch = (() => {
 
   /* ---------- Eventos ---------- */
   document.addEventListener("DOMContentLoaded", () => {
-    $("#btn-batch-photo").addEventListener("click", () => $("#batch-input-photo").click());
+    let pickerVersion=null;
+    $("#btn-batch-photo").addEventListener("click", () => {
+      if(reading||!contextValid()||$("#modal-batch").classList.contains("hidden"))return;
+      pickerVersion=generation;
+      $("#batch-input-photo").click();
+    });
+    $("#batch-input-photo").addEventListener("cancel", () => { pickerVersion=null; });
     $("#btn-batch-file").addEventListener("click", () => $("#batch-input-file").click());
     $("#batch-input-photo").addEventListener("change", (ev) => {
-      const fs = Array.from(ev.target.files || []);
-      if (fs.length) runImport(fromPhotos, fs);
+      const fs = Array.from(ev.target.files || []),version=pickerVersion;
+      pickerVersion=null;
       ev.target.value = "";
+      if (fs.length && contextValid(version) && !$("#modal-batch").classList.contains("hidden")) runImport(fromPhotos, fs);
     });
     $("#batch-input-file").addEventListener("change", (ev) => {
       const fs = Array.from(ev.target.files || []);
       ev.target.value = "";
       if (!fs.length) return;
+      if (hasVideo(fs)) { setStatus("Use a opção de comprovantes para enviar um vídeo por vez.", "err");return; }
       // Contexto geral (Nova transação → Fatura/lista): usa o motor COMPLETO
       // da importação inicial (categoria/cartão/parcela/recorrente por linha),
       // adicionando à pasta atual. Contexto de amigo (categoria pré-definida):

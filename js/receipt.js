@@ -88,6 +88,10 @@ const Receipt = (() => {
   function isPdf(file) {
     return !!file && (file.type === "application/pdf" || /\.pdf$/i.test(file.name || ""));
   }
+  function isVideo(file) {
+    return !!file && (typeof ReceiptVideo !== "undefined" ? ReceiptVideo.isVideo(file) :
+      /^video\//i.test(file.type) || /\.(mp4|mov|webm|m4v)$/i.test(file.name));
+  }
   // Prepara qualquer arquivo aceito pela IA (imagem -> JPEG otimizado; PDF -> base64 puro)
   function prepareFile(file) {
     if (!isPdf(file)) return prepareImage(file);
@@ -137,8 +141,37 @@ const Receipt = (() => {
     }
     return [...cuts,height];
   }
+  // Finish the entire local scan before releasing even the first page. This
+  // also protects resumeUpload, which normally uploads pages as they arrive.
+  async function prepareVideo(file, { onProgress, isCurrent = () => true }) {
+    if (typeof ReceiptVideo === "undefined") throw Error("video_unavailable");
+    const pages = [];
+    let bytes = 0;
+    for await (const part of ReceiptVideo.parts(file, { onProgress, isCurrent })) {
+      if (!isCurrent()) throw Error("context_changed");
+      const c = part?.documentContext, slice = c?.imageSlice;
+      if (part?.mediaType !== "image/jpeg" || typeof part.data !== "string" || !part.data.startsWith("/9j/") ||
+          !Number.isInteger(c?.totalPages) || c.totalPages < 1 || c.totalPages > 120 ||
+          c.pageStart !== pages.length + 1 || c.pageStart !== c.pageEnd || c.pageStart > c.totalPages ||
+          (pages.length && pages[0].documentContext.totalPages !== c.totalPages) ||
+          (c.totalPages > 1 && (!Number.isInteger(slice?.height) || slice.height > 3200 ||
+            slice.before !== (pages.length ? 60 : 0) || slice.after !== (c.pageEnd < c.totalPages ? 60 : 0) ||
+            slice.height <= slice.before + slice.after))) throw Error("video_incomplete");
+      if (part.data.length > 4200000) throw Error("imagem_envio_grande");
+      bytes += part.data.length / 4 * 3 - (part.data.endsWith("==") ? 2 : part.data.endsWith("=") ? 1 : 0);
+      if (bytes > 100000000) throw Error("job_too_large");
+      pages.push(part);
+    }
+    if (!isCurrent()) throw Error("context_changed");
+    if (pages.length !== pages[0]?.documentContext.totalPages) throw Error("video_incomplete");
+    return pages;
+  }
   async function* prepareParts(file, options = {}) {
     if (!file?.size) throw new Error("leitura");
+    if (isVideo(file)) {
+      yield* await prepareVideo(file, options);
+      return;
+    }
     if (isPdf(file)) {
       if (file.size > 50 * 1024 * 1024) throw new Error("pdf_entrada_grande");
       if (typeof PDFLib === "undefined") throw new Error("pdf_biblioteca");
@@ -206,6 +239,11 @@ const Receipt = (() => {
 
   // Mensagem certa quando o preparo do arquivo falha
   function prepFailMsg(e) {
+    if (e?.message === "video_unavailable") return "Recarregue o app para habilitar a leitura de vídeos.";
+    if (e?.message === "video_incomplete") return "Não consegui montar o extrato completo. Grave novamente com rolagem lenta e contínua ou envie prints.";
+    if (e?.message === "job_too_large") return "Os trechos do vídeo ultrapassaram 100 MB. Divida a gravação e envie uma parte por vez.";
+    const videoError = typeof ReceiptVideo !== "undefined" && ReceiptVideo.message(e);
+    if (videoError) return videoError;
     if (e?.message === "imagem_pixels") return "Imagem com mais de 32 megapixels. Recorte ou divida a captura antes de enviar para evitar sobrecarregar o navegador.";
     if (e?.message === "imagem_longa") return "Esta imagem é longa. Use Anexar comprovante para revisar a leitura em trechos legíveis.";
     if (e?.message === "pdf_entrada_grande") return "PDF acima de 50 MB. Divida o documento e envie novamente.";
@@ -496,7 +534,7 @@ const Receipt = (() => {
           context.target !== Dashboard.getImportTargetId() || !Cloud.ownsFolder(context.target)) return;
       // Na edição, a imagem única preenche o lançamento que está aberto.
       const [file] = files;
-      if (files.length === 1 && file.type.startsWith("image/") && Dashboard.isEditingTransaction?.()) {
+      if (files.length === 1 && !isVideo(file) && file.type.startsWith("image/") && Dashboard.isEditingTransaction?.()) {
         analyze(file);
         return;
       }
@@ -529,5 +567,5 @@ const Receipt = (() => {
     refreshKeyUI();
   });
 
-  return { documentReaderVersion: 2, analyze, prepareImage, prepareFile, prepareParts, prepFailMsg, dailyLimitMessage };
+  return { documentReaderVersion: 2, analyze, prepareImage, prepareFile, prepareParts, prepFailMsg, dailyLimitMessage, isVideo };
 })();

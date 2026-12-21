@@ -98,3 +98,31 @@ test('imagem muito grande em pixels falha antes de criar canvases', async () => 
   await assert.rejects(collect(receipt.prepareParts({ name: 'large.png', size: 1000 })), /imagem_pixels/);
   assert.equal(canvases, 0);
 });
+
+test('vídeo só libera os JPEGs após a preparação completa e preserva o contexto das emendas', async () => {
+  const file={name:'sintetico.mp4',type:'video/mp4',size:20};
+  const page=n=>({mediaType:'image/jpeg',data:'/9j/2Q==',label:'trecho '+n,
+    documentContext:{pageStart:n,pageEnd:n,totalPages:2,imageSlice:{height:1800,before:n===1?0:60,after:n===1?60:0}}});
+  const use=parts=>environment({ReceiptVideo:{isVideo:f=>f===file,parts,message:e=>e.message==='video_gap'?'Salto de rolagem.':''}});
+  let done=false;
+  const api=use(async function*(f,{onProgress,isCurrent}){
+    assert.equal(f,file);assert(isCurrent());
+    onProgress(12);yield page(1);onProgress(97);yield page(2);done=true;
+  });
+  const seen=[],progress=[];
+  for await(const part of api.prepareParts(file,{onProgress:n=>progress.push(n)})){assert(done);seen.push(part);}
+  assert.deepEqual(seen,[page(1),page(2)]);
+  assert.deepEqual(progress,[12,97]);
+  assert.equal(api.prepFailMsg(Error('video_gap')),'Salto de rolagem.');
+  for(const mutate of [p=>p.length=0,p=>p.pop(),p=>p.reverse(),p=>p[1].documentContext.totalPages=3,
+    p=>p[1].documentContext.imageSlice.before=59,p=>p[0].mediaType='video/mp4',p=>p[0].data='AAAA']){
+    const pages=[page(1),page(2)];mutate(pages);
+    const bad=use(async function*(){yield* pages;});
+    await assert.rejects(bad.prepareParts(file).next(),/video_incomplete/);
+  }
+  const failed=use(async function*(){yield page(1);throw Error('video_gap');});
+  await assert.rejects(failed.prepareParts(file).next(),/video_gap/);
+  const cancelled=use(async function*(){yield page(1);yield page(2);});
+  await assert.rejects(cancelled.prepareParts(file,{isCurrent:()=>false}).next(),/context_changed/);
+  await assert.rejects(environment().prepareParts(file).next(),/video_unavailable/);
+});

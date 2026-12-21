@@ -67,6 +67,11 @@ const ReceiptJobs=(()=>{
   leitura_indisponivel:'O serviço de leitura está indisponível.',
  };
  function message(e){
+  if(e?.message==='context_changed')return 'Envio interrompido. Retome na conta e na pasta originais.';
+  if(e?.message==='upload_in_progress')return 'Aguarde o envio atual terminar.';
+  if(e?.message==='video_mixed')return 'Selecione apenas o vídeo original para retomar o envio.';
+  if(e?.message==='video_mismatch')return 'Os trechos não correspondem ao envio inicial. Escolha o vídeo original no mesmo aparelho e navegador.';
+  if(e?.message==='video_prepare')return Receipt.prepFailMsg(e.cause);
   if(e?.message==='receipt_daily_limit')return Receipt.dailyLimitMessage(e.retryAfter);
   if(e?.message==='rate_limit')return 'Muitas leituras em sequência. Aguarde e tente novamente.';
   if(Object.hasOwn(readingErrors,e?.message))return readingErrors[e.message];
@@ -75,10 +80,10 @@ const ReceiptJobs=(()=>{
  function uploadMessage(e){return message(e)+(e?.receiptJobCreated?' Confira o andamento no sino de notificações antes de reenviar.':' O arquivo não foi enviado para leitura.');}
  async function request(body,context={owner:owner(),folder:folder()}){
   if(!context.owner||owner()!==context.owner)throw Error('login_required');
-  if(folder()!==context.folder)throw Error('context_changed');
+  const check=()=>{if(owner()!==context.owner||folder()!==context.folder||context.isCurrent?.()===false)throw Error('context_changed');};
+  check();
   let token=await Cloud.getToken();if(!token)throw Error('login_required');
-  if(owner()!==context.owner||folder()!==context.folder)throw Error('context_changed');
-  const send=()=>{if(owner()!==context.owner||folder()!==context.folder)throw Error('context_changed');return fetch(URL,{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},body:JSON.stringify(body),signal:AbortSignal.timeout(body.action==='upload'?65000:30000)});};
+  const send=()=>{check();return fetch(URL,{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},body:JSON.stringify(body),signal:AbortSignal.timeout(body.action==='upload'?65000:30000)});};
   let res=await send();
   if(res.status===401){await Cloud.syncNow();if(owner()!==context.owner)throw Error('login_required');const next=await Cloud.getToken();if(next&&next!==token){token=next;res=await send();}}
   const data=await res.json().catch(()=>({}));
@@ -86,7 +91,7 @@ const ReceiptJobs=(()=>{
    const code=res.status===429 && data.error!=='receipt_daily_limit'?'rate_limit':data.error||'service_unavailable';
    throw Object.assign(Error(code),{retryAfter:data.retryAfter});
   }
-  if(owner()!==context.owner||folder()!==context.folder)throw Error('context_changed');return data;
+  check();return data;
  }
  async function pageInfo(part){
   const bytes=Uint8Array.from(atob(part.data),c=>c.charCodeAt(0));
@@ -99,8 +104,41 @@ const ReceiptJobs=(()=>{
    catch(e){if(attempt===3||['login_required','context_changed','invalid_page','job_not_found','upload_closed','rate_limit','receipt_daily_limit'].includes(e.message))throw e;}
   }
  }
+ // Only the JPEGs expected at these exact positions can finish an interrupted
+ // video. Verify all missing parts before sending any, even if decoding changed.
+ async function resumeVideo(id,file,context,missing){
+  const progress=document.querySelector('#receipt-jobs [data-jobs-progress]');
+  const current=()=>context.isCurrent() && folder()===context.folder &&
+   (Cloud.getFolderOwner ? Cloud.getFolderOwner() : owner())===context.owner;
+  const update=text=>{if(progress&&current()){progress.hidden=false;progress.textContent=text;}};
+  const selected=[];
+  try{
+   update('Preparando vídeo neste aparelho…');
+   try{
+    for await(const part of Receipt.prepareParts(file,{singlePage:true,isCurrent:current,
+     onProgress:n=>update('Preparando vídeo neste aparelho · '+Math.round(n)+'%')})){
+     if(!current())throw Error('context_changed');
+     const index=part.documentContext.pageStart-1,p=missing.get(index);
+     if(!p)continue;
+     const info=await pageInfo(part);
+     if(p.sha256!==info.sha256||p.media_type!==info.mediaType||p.byte_size!==info.bytes)throw Error('video_mismatch');
+     selected.push({index,data:part.data});
+    }
+   }catch(e){
+    if(e.message==='context_changed'||e.message==='video_mismatch')throw e;
+    throw Error('video_prepare',{cause:e});
+   }
+   if(selected.length!==missing.size)throw Error('video_mismatch');
+   for(const [i,part] of selected.entries()){
+    update('Enviando trechos restantes · '+(i+1)+'/'+selected.length);
+    await uploadPart(id,part.index,part.data,context);missing.delete(part.index);
+   }
+  }finally{if(progress){progress.hidden=true;progress.textContent='';}}
+ }
  async function resumeUpload(id,files,context){
   if(uploading)throw Error('upload_in_progress');
+  const video=files.some(file=>Receipt.isVideo?.(file));
+  if(video&&files.length!==1)throw Error('video_mixed');
   uploading=true;
   try{
    const manifest=await request({action:'upload-manifest',id},context);
@@ -108,7 +146,8 @@ const ReceiptJobs=(()=>{
    if(manifest.status!=='uploading'){await refresh();return;}
    const missing=new Map(manifest.missing.map(p=>[p.page_index,p]));
    let matched=0;
-   for(const file of files){
+   if(video)await resumeVideo(id,files[0],context,missing);
+   else for(const file of files){
     for await(const part of Receipt.prepareParts(file,{singlePage:true})){
      const info=await pageInfo(part);
      for(const [index,p] of missing){
@@ -126,13 +165,14 @@ const ReceiptJobs=(()=>{
  }
  async function submit(tasks,extraRows,onProgress,options={}){
   if(uploading)throw Error('upload_in_progress');uploading=true;
-  const context={owner:owner(),folder:folder()},id=crypto.randomUUID();
+  const context={owner:owner(),folder:folder(),isCurrent:options.isCurrent},id=crypto.randomUUID();
   let created=false;
   try{
    if(!context.owner||!context.folder)throw Error('login_required');
    const pages=[];
    const documentAuto=!extraRows.length && tasks.length>0 && tasks.every(t=>t.part.mediaType==='application/pdf');
    for(const t of tasks){
+    if(context.isCurrent?.()===false)throw Error('context_changed');
     pages.push({...await pageInfo(t.part),label:t.label,documentId:t.documentId,context:{...t.part.documentContext,...(documentAuto?{documentAuto:true,documentCategory:options.category || null}:{}),...(options.photoAuto?{photoAuto:true,photoCategory:options.category || null}:{})}});
    }
    await request({action:'create',id,folder:context.folder,pages,categories:Dashboard.getCats(),cards:CARDS,extraRows},context);
@@ -259,12 +299,13 @@ const ReceiptJobs=(()=>{
  }
  document.addEventListener('DOMContentLoaded',()=>{
   const resumeFiles=document.querySelector('#receipt-resume-files');
+  resumeFiles?.addEventListener('cancel',()=>{resumeTarget=null;});
   resumeFiles?.addEventListener('change',async()=>{
    const files=Array.from(resumeFiles.files||[]),target=resumeTarget;
    resumeTarget=null;resumeFiles.value='';
-   if(!files.length||!target)return;
+   if(!files.length||!target||!target.context.isCurrent())return;
    try{await resumeUpload(target.id,files,target.context);}
-   catch(err){toast(message(err));}
+   catch(err){if(target.context.isCurrent())toast(message(err));}
   });
   document.querySelector('#hero-notifications')?.addEventListener('click',openNotifications);
   document.querySelector('#receipt-notifications-close')?.addEventListener('click',closeNotifications);
@@ -279,7 +320,9 @@ const ReceiptJobs=(()=>{
      const data=await request({action:'get',id},before);
      if(data.job.status!=='ready'||data.job.document_auto){await refresh();return;}
      closeNotifications();
-     Batch.open({title:photoResult(data.job)?'Correção opcional da foto':'Conferir documentos e lançamentos',hideSources:true,backgroundJob:data});
+     const video=data.pages?.[0]?.label?.startsWith('Vídeo · ');
+     const title=photoResult(data.job)?(video?'Correção opcional do vídeo':'Correção opcional da foto'):'Conferir documentos e lançamentos';
+     Batch.open({title,hideSources:true,backgroundJob:data});
     }
     else if(action==='view'||action==='printed'){
      const n=lastJobs.find(j=>j.id===id)?.document_notice;
@@ -302,7 +345,11 @@ const ReceiptJobs=(()=>{
     else if(action==='resume'){
      const context={owner:owner(),folder:folder()},job=lastJobs.find(j=>j.id===id);
      if(job && job.uploaded===job.total_pages)await resumeUpload(id,[],context);
-     else if(job && resumeFiles){resumeTarget={id,context};resumeFiles.value='';resumeFiles.click();}
+     else if(job && resumeFiles){
+      const panel=document.querySelector('#receipt-jobs'),wasOpen=panel?.open,selected=version;
+      context.isCurrent=()=>version===selected&&(!wasOpen||panel.open);
+      resumeTarget={id,context};resumeFiles.value='';resumeFiles.click();
+     }
     }
     else if(action==='retry'){await request({action,id});await refresh();}
    }catch(err){toast(message(err));}finally{button.disabled=false;}

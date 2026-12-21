@@ -39,7 +39,7 @@ const StripeTest = (() => {
     cancel();
     view = next;
     row.hidden = !view;
-    message("");
+    message("", !!view);
   }
   function active(job) {
     if (pending !== job) return false;
@@ -77,7 +77,7 @@ const StripeTest = (() => {
       if (response.ok && result?.status === "connected") message("Conexão confirmada no ambiente de teste da Stripe.");
       else if (response.status === 401) message("Entre novamente na conta para testar.");
       else if (response.status === 403) message("Sincronize a pasta Eleven e confira o vínculo no servidor.", true);
-      else if (response.status === 503 && result?.status === "setup_required") message("Confira a configuração da Stripe no servidor.", true);
+      else if (response.status === 503 && result?.status === "setup_required") message("Confira a chave de teste e o identificador da Eleven na Vercel.", true);
       else message("Não foi possível confirmar a conexão. Tente novamente.");
     } catch {
       if (active(job)) message("Não foi possível testar agora. Confira sua conexão e tente novamente.");
@@ -87,6 +87,21 @@ const StripeTest = (() => {
   }
   button.addEventListener("click", run);
   target.addEventListener("click", () => target.select());
+  const copy = el("copy");
+  copy?.addEventListener("click", async () => {
+    const before = view;
+    render(currentFolder());
+    if (!view || before !== view || setup.hidden || target.value !== view.target) return;
+    try {
+      await navigator.clipboard.writeText(view.target);
+      if (view === before && !pending) status.textContent = "Identificador da Eleven copiado.";
+    } catch {
+      if (view !== before || pending || setup.hidden) return;
+      target.focus();
+      target.select();
+      status.textContent = "Identificador selecionado. Use a opção Copiar do aparelho.";
+    }
+  });
   document.addEventListener("fyg:cloudstate", () => render(currentFolder()));
   document.addEventListener("fyg:screen", event => render(event.detail?.id === "screen-dash" ? currentFolder() : null));
   return { render };

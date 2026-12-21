@@ -2347,7 +2347,7 @@ const Dashboard = (() => {
     $("#tx-photo-folder").textContent = ds.name;
     $("#tx-photo-hint").textContent = isEdit
       ? "Escolha uma imagem para preencher este lançamento."
-      : "Confira valor, data e conta pelo sino.";
+      : "Foto, vídeo, PDF ou planilha.";
     txType = isEdit ? tx.type : (opts.type === "receita" ? "receita" : "despesa");
     const paidBox = $("#tx-paid"), trackBox = $("#tx-payable");
     trackBox.checked = trackBox.defaultChecked = isEdit ? !!tx.paymentStatus : !!opts.pending;

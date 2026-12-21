@@ -124,11 +124,13 @@ function panel(){
   const state={ds:{...folder},owner:"https://example.supabase.co|"+OWNER,owned:true,token:"synthetic-session"};
   const calls=[],handlers={},timers=new Set();
   const nodes={};
-  for(const id of ["row","button","status","setup","target"]){
+  const copied=[];
+  for(const id of ["row","button","status","setup","target","copy"]){
     nodes[id]={hidden:id==="row"||id==="setup",textContent:id==="button"?"Testar conexão":"",
       addEventListener(event,fn){this[event]=fn;},select(){this.selected=true;}};
   }
   const context=vm.createContext({
+    navigator:{clipboard:{writeText:async value=>copied.push(value)}},
     AbortController,document:{getElementById:id=>nodes[id.replace("stripe-test-","")],addEventListener:(event,fn)=>{handlers[event]=fn;}},
     Dashboard:{getImportTargetId:()=>state.ds?.id,currentDatasetName:()=>state.ds?.name,currentProfile:()=>state.ds?.profile},
     Cloud:{getFolderOwner:()=>state.owner,ownsFolder:()=>state.owned,getToken:()=>state.token},
@@ -137,8 +139,19 @@ function panel(){
   });
   const subject=vm.runInContext(uiSource+"\nStripeTest;",context);
   const render=()=>subject.render(state.ds);
-  return {state,nodes,render,calls,timers,handlers,click:nodes.button.click};
+  return {state,nodes,render,calls,timers,handlers,click:nodes.button.click,copied};
 }
+test("configuração inicial da Eleven permite copiar somente o destino atual sem consultar a Stripe",async()=>{
+  const h=panel();h.render();
+  assert.equal(h.nodes.setup.hidden,false);
+  await h.nodes.copy.click();
+  assert.deepEqual(h.copied,[target]);
+  h.state.owner=null;
+  await h.nodes.copy.click();
+  assert.equal(h.copied.length,1);
+  assert.equal(h.nodes.target.value,"");
+  assert.equal(h.calls.length,0);
+});
 test("o painel só testa a Eleven empresarial vinculada e apenas por clique, sem receber chave ou exibir valores",async()=>{
   const h=panel(), {nodes,state}=h;
   for(const ds of [null,{...folder,profile:"pf"},{...folder,name:"Eleven duplicada"}]){

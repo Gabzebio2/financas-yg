@@ -50,6 +50,49 @@ test('logout e troca de pasta limpam notificações e fecham o diálogo',async()
  h.setUser(null);await h.api.refresh();assert.equal(h.node('#receipt-jobs').open,false);assert.equal(h.node('#receipt-notification-count').classList.contains('hidden'),true);assert.doesNotMatch(h.node('[data-jobs-list]').innerHTML,/Extrato fictício/);
  h.setUser('other');h.setFolder('other-folder');h.setJobs([]);await h.api.refresh();assert.match(h.node('[data-jobs-list]').innerHTML,/Tudo em dia/);
 });
+test('retomada de vídeo valida todos os hashes e a posição de cada trecho no envio original',async()=>{
+ const source={name:'sintetico.mp4',type:'video/mp4'};
+ const frames=['first','second','third'].map(s=>Buffer.from(s));
+ const missing=[1,2].map(index=>({page_index:index,media_type:'image/jpeg',byte_size:frames[index].length,
+   sha256:require('node:crypto').createHash('sha256').update(frames[index]).digest('hex')}));
+ for(const mode of ['changed','mixed','closed','switch','ok']){
+  const h=setup([{...job('uploading'),total_pages:3}]);await settle();
+  await h.node('#hero-notifications').fire('click');await settle();
+  const input=h.node('#receipt-resume-files'),panel=h.node('#receipt-jobs');input.click=()=>{};h.ctx.atob=atob;
+  h.ctx.Receipt={isVideo:f=>f===source,async *prepareParts(file,{isCurrent,onProgress}){
+   assert.equal(file,source);onProgress(32);
+   assert.match(h.node('#receipt-jobs [data-jobs-progress]').textContent,/32%/);
+   if(mode==='closed')panel.close();
+   if(mode==='switch')h.setFolder('another');
+   for(const [i,frame] of frames.entries()){
+    if(!isCurrent())throw Error('context_changed');
+    const data=mode==='changed'&&i===2?frames[0]:frame;
+    yield {mediaType:'image/jpeg',data:data.toString('base64'),documentContext:{pageStart:i+1}};
+   }
+  }};
+  const fallback=h.ctx.fetch;
+  h.ctx.fetch=async(u,opt)=>{
+   if(JSON.parse(opt.body).action==='upload-manifest')return {ok:true,json:async()=>({status:'uploading',folder:'folder',missing})};
+   return fallback(u,opt);
+  };
+  await panel.fire('click',{target:{closest:()=>({dataset:{action:'resume',job:'test'}})}});
+  input.files=mode==='mixed'?[source,{}]:[source];await input.fire('change');
+  assert.deepEqual(h.requests.filter(r=>r.action==='upload').map(r=>[r.id,r.index,r.data]),mode==='ok'?
+   [1,2].map(index=>['test',index,frames[index].toString('base64')]):[]);
+  assert.equal(h.requests.filter(r=>r.action==='submit').length,mode==='ok'?1:0);
+  assert(!h.requests.some(r=>r.action==='create'||r.action==='commit'));
+ }
+});
+test('cancelamento durante o cálculo do hash de um vídeo impede a criação do envio',async()=>{
+ const h=setup();await settle();h.ctx.atob=atob;h.ctx.Dashboard.getCats=()=>[];h.ctx.CARDS=[];
+ let active=true;
+ const task={label:'Vídeo',documentId:'document-1',part:{mediaType:'image/jpeg',data:'eA==',
+   documentContext:{pageStart:1,pageEnd:1,totalPages:1}}};
+ const action=h.api.submit([task],[],null,{photoAuto:true,isCurrent:()=>active});
+ active=false;
+ await assert.rejects(action,/context_changed/);
+ assert(!h.requests.some(r=>r.action!=='list'));
+});
 test('documento confirmado em outro aparelho atualiza a pasta uma vez e pode ser aberto pelo sino',async()=>{
  const h=setup([]);await settle();let pulls=0,shown=[];
  h.ctx.Cloud.syncNow=async()=>{pulls++;return true;};h.ctx.Dashboard.showReceiptTransactions=id=>shown.push(id);

@@ -144,6 +144,65 @@ test('erro de confirmação mantém a prévia e permite repetir o mesmo job sem 
  env.batch.save();await new Promise(resolve=>setImmediate(resolve));assert.equal(attempts,2);
 });
 
+function videoBatch(){
+  const file={type:'video/mp4',name:'privado.mp4',size:500},sent=[];
+  let folder='folderA',owner='ownerA',owned=true,release;
+  const wait=new Promise(resolve=>{release=resolve;});
+  const env=setup({
+    Cloud:{getSyncState:()=>({owner}),getFolderOwner:()=>owner,ownsFolder:id=>owned&&id===folder},
+    Receipt:{documentReaderVersion:2,isVideo:f=>f===file,async *prepareParts(f,{onProgress,isCurrent}){
+      assert.equal(f,file);onProgress(47);await wait;
+      for(let i=1;i<=2;i++){
+        if(!isCurrent())return;
+        yield {mediaType:'image/jpeg',data:'jpg'+i,label:'trecho '+i,
+          documentContext:{pageStart:i,pageEnd:i,totalPages:2}};
+      }
+    }},
+    ReceiptJobs:{submit:async(tasks,extra,progress,options)=>sent.push({tasks,extra,options})}
+  });
+  env.context.Dashboard.getImportTargetId=()=>folder;
+  return {...env,sent,file,release,setFolder:v=>folder=v,setOwner:v=>owner=v,revoke:()=>owned=false};
+}
+test('vídeo no novo lançamento e na importação segue uma fila de fotos automática sem expor nome, vídeo ou áudio',async()=>{
+  for(const picker of [true,false]){
+    const env=videoBatch();
+    let work;
+    if(picker){
+      env.batch.open();
+      env.node('#btn-batch-photo').click();
+      env.node('#batch-input-photo').fire('change',{files:[env.file]});
+    }else work=env.batch.openWithFiles([env.file]);
+    assert.match(env.node('#batch-status').textContent,/47%/);
+    assert.equal(env.sent.length,0);env.release();await work;await new Promise(setImmediate);
+    assert.equal(env.sent.length,1);
+    const [{tasks,extra,options}]=env.sent;
+    assert.equal(options.photoAuto,true);assert.equal(extra.length,0);
+    assert.equal(new Set(tasks.map(t=>t.documentId)).size,1);
+    assert.deepEqual(Array.from(tasks,t=>[t.part.mediaType,t.part.data]),[['image/jpeg','jpg1'],['image/jpeg','jpg2']]);
+    assert.doesNotMatch(JSON.stringify(tasks),/privado|mp4/);
+    assert(env.node('#modal-batch').classList.contains('hidden'));
+    assert.equal(env.savedCount(),0);
+  }
+});
+test('misturas com vídeo, retorno tardio do seletor, cancelamento, logout e troca de pasta não iniciam envio',async()=>{
+  for(const other of [{name:'foto.jpg',type:'image/jpeg'},{name:'planilha.xlsx'},{name:'doc.pdf'}]){
+    const env=videoBatch();
+    await env.batch.openWithFiles([other,env.file]);
+    assert.match(env.node('#batch-status').textContent,/vídeo por vez/);assert.equal(env.sent.length,0);
+  }
+  for(const change of [env=>env.batch.close(),env=>env.node('#modal-batch').classList.add('hidden'),
+    env=>env.setOwner(null),env=>env.setFolder('folderB'),env=>env.setOwner('ownerB'),env=>env.revoke()]){
+    const env=videoBatch();
+    const reading=env.batch.openWithFiles([env.file]);
+    change(env);env.release();await reading;
+    assert.equal(env.sent.length,0,String(change));
+  }
+  const stale=videoBatch();stale.batch.open();stale.node('#btn-batch-photo').click();
+  stale.batch.close();stale.batch.open();stale.release();
+  stale.node('#batch-input-photo').fire('change',{files:[stale.file]});
+  await new Promise(setImmediate);assert.equal(stale.sent.length,0);
+});
+
 test('PDF antigo pronto com observações inclui no primeiro clique sem abrir os detalhes',async()=>{
  const writes=[];
  const env=setup({ReceiptJobs:{commit:async(id,txs)=>{writes.push({id,txs});return {transactions:[{id:'receipt_old_0'}]};},refresh(){}},Cloud:{syncNow:async()=>true}});

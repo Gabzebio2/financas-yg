@@ -43,6 +43,8 @@
 !/js/navigation.js
 !/js/rates.js
 !/js/receipt.js
+!/js/scroll-match.js
+!/js/receipt-video.js
 !/js/theme.js
 !/js/whatsapp.js
 !/lib/chart.min.js
