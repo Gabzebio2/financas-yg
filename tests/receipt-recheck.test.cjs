@@ -77,3 +77,38 @@ test('validação de datas protege lançamentos, parcelas e vencimentos contra a
  assert.equal(record.billDueDate,undefined);
  assert.equal(record.billClosingDate,undefined);
 });
+test('quando a IA volta, apenas fotos automáticas interrompidas por autenticação na mesma pasta podem retomar',async()=>{
+ const {createBackend,digest}=await core(),bytes=new TextEncoder().encode('amostra fictícia');
+ const previous='10000000-0000-4000-8000-000000000001',user='10000000-0000-4000-8000-000000000002';
+ const source={user_id:user,folder_id:'ficticia',created_at:'2026-12-17T17:00:00Z'};
+ const photo={media_type:'image/jpeg',uploaded:true,auto:true,lease_token:null,error_code:'chave_ia_recusada'};
+ const old={id:previous,...source,total_pages:1,receipt_job_pages:[photo]};
+ for(const [row,ok,expected] of [[old,true,1],[old,false,0],[{...old,user_id:previous},true,0],
+  [{...old,folder_id:'outra'},true,0],[{...old,total_pages:2},true,0],
+  ...[{error_code:'tempo_ia'},{error_code:'saldo_ia'},{auto:false},{uploaded:false},{lease_token:id},
+   {media_type:'application/pdf'}].map(change=>[{...old,receipt_job_pages:[{...photo,...change}]},true,0])]){
+  const retries=[],filters=[];
+  const p={job_id:id,page_index:0,media_type:'image/jpeg',object_path:'mock',byte_size:bytes.length,
+   sha256:await digest(bytes),context:{photoAuto:true},first_result:null,lease_token:id};
+  const b=createBackend({url:'https://test.invalid',serviceKey:'mock',fetcher:async(raw,opt)=>{
+   const u=new URL(raw),path=u.pathname;
+   if(path.endsWith('/receipt_claim_auto_document'))return Response.json(null);
+   if(path.endsWith('/receipt_claim'))return Response.json({page:p,categories:[],cards:[]});
+   if(path.endsWith('/receipt_jobs')){
+    if(u.searchParams.has('created_at')){filters.push(u.searchParams);return Response.json([row]);}
+    return Response.json(u.searchParams.has('status')?[source]:[]);
+   }
+   if(path.includes('/storage/'))return new Response(bytes);
+   if(path.endsWith('/receipt_worker_config'))return Response.json([{token:'test'}]);
+   if(path.endsWith('/receipt-worker'))return Response.json({provider:'openai',reviewMode:'automatic',itens:[]});
+   if(path.endsWith('/receipt_finish'))return Response.json(ok);
+   if(path.endsWith('/receipt_retry')){retries.push(JSON.parse(opt.body));return Response.json('queued');}
+   return Response.json({accepted:true});
+  }});
+  await b.work();
+  assert.equal(filters.length,ok?1:0);
+  if(ok)for(const [k,v] of Object.entries({status:'eq.error',retry_count:'lt.2',user_id:'eq.'+user,folder_id:'eq.ficticia',
+   extra_rows:'eq.[]',committed_transactions:'is.null',photo_notice:'is.null',document_auto:'eq.false'}))assert.equal(filters[0].get(k),v);
+  assert.deepEqual(retries,expected?[{p_user:user,p_id:previous}]:[]);
+ }
+});

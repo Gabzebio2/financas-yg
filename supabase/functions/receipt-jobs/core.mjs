@@ -235,6 +235,27 @@ export function createBackend({url,serviceKey,publicKey,fetcher=fetch}){
   // Neither case authorizes this worker to finalize the stale page.
   return true;
  }
+ // A successful, finalized read is evidence the configured provider works
+ // again. Resume only earlier automatic photos for this owner and folder.
+ // The locked retry RPC preserves completed pages and rejects lost races.
+ async function recoverBlockedPhotos(id){
+  if(!uuid(id))return;
+  const [source]=await admin('/rest/v1/receipt_jobs?id=eq.'+id+'&status=in.(ready,committed)&select=user_id,folder_id,created_at');
+  if(!uuid(source?.user_id)||!source.folder_id||!source.created_at)return;
+  const previous=await admin('/rest/v1/receipt_jobs?user_id=eq.'+source.user_id+'&folder_id=eq.'+encodeURIComponent(source.folder_id)+
+   '&created_at=lt.'+encodeURIComponent(source.created_at)+'&expires_at=gt.'+encodeURIComponent(new Date().toISOString())+
+   '&status=eq.error&retry_count=lt.2&photo_notice=is.null&document_auto=eq.false&committed_transactions=is.null&extra_rows=eq.[]'+
+   '&select=id,user_id,folder_id,total_pages,receipt_job_pages(media_type,uploaded,auto:context->photoAuto,error_code,lease_token)&order=created_at.asc&limit=2');
+  const credentials=new Set(['chave_ia_recusada','configuracao_ia']);
+  for(const job of previous){
+   const rows=job.receipt_job_pages;
+   if(job.user_id!==source.user_id||job.folder_id!==source.folder_id||job.id===id||!uuid(job.id)||
+      !Array.isArray(rows)||rows.length!==job.total_pages||!rows.some(r=>credentials.has(r.error_code))||
+      !rows.every(r=>r.uploaded===true&&r.auto===true&&r.media_type?.startsWith('image/')&&!r.lease_token&&
+       (!r.error_code||credentials.has(r.error_code))))continue;
+   await rpc('receipt_retry',{p_user:source.user_id,p_id:job.id});
+  }
+ }
  async function work(){
   // A cleanup outage must not stop reading; the next cron run retries deletion.
   await cleanup().catch(()=>console.warn('receipt_cleanup_retry'));
@@ -274,7 +295,11 @@ export function createBackend({url,serviceKey,publicKey,fetcher=fetch}){
     if(p.audit_retries===1 && p.context?.photoAuto===true && p.first_result?.reviewMode==='compared' &&
        Array.isArray(p.first_result.photoPlan?.entries) && !corroborates(p.first_result,result))result=p.first_result;
     await applyPhotoHistory(p,result,task.categories);
-    await rpc('receipt_finish',{p_job:p.job_id,p_index:p.page_index,p_lease:p.lease_token,p_result:result});
+    const accepted=await rpc('receipt_finish',{p_job:p.job_id,p_index:p.page_index,p_lease:p.lease_token,p_result:result});
+    if(accepted===true && result.provider==='openai' && result!==p.first_result &&
+       ['automatic','compared'].includes(result.reviewMode)){
+      await recoverBlockedPhotos(p.job_id).catch(()=>console.warn('receipt_recovery_unavailable'));
+    }
    }
   }catch(e){
    const allowed=['saldo_ia','configuracao_ia','chave_ia_recusada','resposta_incompleta','tempo_ia','page_too_dense','arquivo_indisponivel','arquivo_invalido'];

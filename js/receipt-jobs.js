@@ -217,7 +217,15 @@ const ReceiptJobs=(()=>{
    `<div class="receipt-notifications-empty"><strong>${!owner()?'Entre na sua conta':!folder()?'Abra uma pasta':'Tudo em dia'}</strong>${!owner()?'Conecte sua conta para acompanhar seus documentos privados.':!folder()?'As notificações dos documentos aparecem na pasta em que você os enviou.':'Quando você enviar um comprovante, o andamento e o resultado aparecerão aqui.'}</div>`;
  }
  function closeNotifications(){const panel=document.querySelector('#receipt-jobs');if(panel?.open)panel.close();}
- function openNotifications(){const panel=document.querySelector('#receipt-jobs');if(!panel)return;if(!panel.open)panel.showModal();render(lastJobs);refresh();}
+ function openNotifications(){
+  const panel=document.querySelector('#receipt-jobs');if(!panel)return;
+  // Limpe a lista anterior antes de marcar resultados como vistos sob outra conta.
+  const changed=owner()!==lastOwner||folder()!==lastFolder;
+  if(changed)refresh();
+  if(!panel.open)panel.showModal();
+  render(lastJobs);
+  if(!changed)refresh();
+ }
  async function refresh(){
   clearTimeout(timer);const o=owner(),f=folder();
   if(o!==lastOwner||f!==lastFolder){version++;lastOwner=o;lastFolder=f;loadSeen();closeNotifications();render([]);}

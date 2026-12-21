@@ -112,6 +112,14 @@ test('exceções de foto ficam no histórico com motivos e sem cobrança depois 
  assert.equal(h.opened[0].title,'Correção opcional da foto');assert(!h.requests.some(r=>r.action==='commit'));
 });
 
+test('abrir o sino durante a troca de conta não marca resultado antigo na nova conta',async()=>{
+ const seen=new Map(),photo={...job('ready','old-job'),photo_notice:{items:[],pending:[{reason:'Leitura incompleta'}]}};
+ const h=setup([photo],seen);await settle();h.setUser('second');h.setJobs([]);
+ await h.node('#hero-notifications').fire('click');await settle();
+ assert.equal(h.node('#receipt-jobs').open,true);assert.doesNotMatch(h.node('[data-jobs-list]').innerHTML,/old-job/);
+ assert.deepEqual(JSON.parse(seen.get('fyg:photo-notices:second:folder')),[]);
+});
+
 test('foto sem inclusão não ganha atalho de lançamentos nem esconde erro ou documento manual',async()=>{
  const partial={...job('ready','photo'),photo_notice:{items:[],pending:[{reason:'Leitura incompleta'}]}};
  const h=setup([partial]);await settle();
